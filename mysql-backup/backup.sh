@@ -64,6 +64,10 @@ delete_old_backups() {
     local i
 
     for ((i = 0; i < excess; i++)); do
+        # A file with a later date (e.g. the clock was wrong) must not push out the new backup
+        if [ "${backups[i]}" = "$BACKUP_FILE" ]; then
+            continue
+        fi
         echo "    - Deleting old backup: ${backups[i]}"
         rm -f "${backups[i]}"
     done
