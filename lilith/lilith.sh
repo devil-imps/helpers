@@ -26,7 +26,8 @@ METADATA_CHECKED=0
 METADATA_MAX_AGE=1440 # Minutes after which install refreshes the metadata
 REPLACED_DEPS=""      # Dependencies of the old versions replaced by an update
 UPDATE_ALL=0          # Set when all installed packages are being updated
-STOP_UPDATES=0        # Set when updating more packages makes no sense (e.g. the disk is full)
+STOP_UPDATES=0        # Set when updating more packages makes no sense (e.g. files cannot be saved)
+TOO_BIG_PACKAGES=" "  # Packages that did not fit on the disk when they were downloaded or extracted
 LOCK_HELD=0
 RESTORE_FAILED=0
 UPDATE_SCOPE=""   # Installed packages that can be updated together with the requested one
@@ -127,10 +128,18 @@ use_system_tools() {
 }
 
 #
+# Delete extracted packages, also if they contain read-only directories, which rm cannot empty
+#
+remove_extracted_files() {
+    chmod -R u+rwX "$@" 2>/dev/null
+    rm -rf "$@"
+}
+
+#
 # Remove temporary files of this process
 #
 cleanup_temp_files() {
-    rm -rf "${TEMP_DIR:?}/extract_$$" "${TEMP_DIR:?}/extract_$$.pkg" \
+    remove_extracted_files "${TEMP_DIR:?}/extract_$$" "${TEMP_DIR:?}/extract_$$.pkg" \
         "${TEMP_DIR:?}/extract_$$.rewrite" "${TEMP_DIR:?}/extract_$$.taken"
 }
 
@@ -1080,7 +1089,8 @@ restore_replaced_package() {
 #
 recover_interrupted_replacement() {
     # Files left by killed processes. First, because it frees space that restoring may need.
-    rm -rf "${TEMP_DIR:?}"/extract_* "$ROLLBACK_DIR.done"
+    remove_extracted_files "${TEMP_DIR:?}"/extract_*
+    rm -rf "$ROLLBACK_DIR.done"
 
     if [ -s "$ROLLBACK_DIR/name" ]; then
         print_warning "The last Lilith command was interrupted while replacing a package"
@@ -1221,6 +1231,8 @@ deploy_extracted_package() {
     if [ $failed -eq 0 ] && [ -d "$temp_extract/usr/local" ]; then
         # Some files may be unreadable even for the owner (e.g. mode 4111), and cannot be copied then
         chmod -R u+rX "$temp_extract/usr/local"
+        # Files in read-only directories could not be updated or removed later
+        find "$temp_extract/usr/local" -type d ! -perm -u+w -exec chmod u+w {} +
         run_file_step rewrite_package_paths "$temp_extract/usr/local" || failed=1
     fi
 
@@ -1284,6 +1296,12 @@ record_installed_package() {
 install_package_file() {
     local package_name="$1"
 
+    # Every package that depends on this one tries to update it, so do not download it again each time
+    if [[ $TOO_BIG_PACKAGES == *" $package_name "* ]]; then
+        print_error "Skipping $package_name, because there was not enough space for it"
+        return 1
+    fi
+
     # Get the actual package file path from the JSON
     local package_path
     package_path=$(parse_package_info "$package_name" "path")
@@ -1311,8 +1329,8 @@ install_package_file() {
         print_warning "Failed to download: $package_filename from $package_url"
         print_warning "Reason: $DOWNLOAD_ERROR"
         if is_disk_full_error "$DOWNLOAD_ERROR"; then
-            # Trying again cannot help
-            STOP_UPDATES=1
+            # Trying again cannot help, but smaller packages may still fit
+            TOO_BIG_PACKAGES="$TOO_BIG_PACKAGES$package_name "
             return 1
         fi
         return 2
@@ -1323,7 +1341,7 @@ install_package_file() {
     # Create a temporary extraction directory
     local temp_extract="$TEMP_DIR/extract_$$"
     # Never mix in files left by an interrupted run that had the same process ID
-    rm -rf "$temp_extract"
+    remove_extracted_files "$temp_extract"
     mkdir -p "$temp_extract"
 
     # Extract the package to temporary directory
@@ -1331,9 +1349,9 @@ install_package_file() {
         print_error "Failed to extract: $package_filename"
         print_error "Reason: $(get_failure_reason "$EXTRACT_ERROR")"
         if is_disk_full_error "$EXTRACT_ERROR"; then
-            STOP_UPDATES=1
+            TOO_BIG_PACKAGES="$TOO_BIG_PACKAGES$package_name "
         fi
-        rm -rf "$temp_extract"
+        remove_extracted_files "$temp_extract"
         rm -f "$temp_package"
         return 1
     fi
@@ -1345,7 +1363,7 @@ install_package_file() {
     if is_package_installed "$package_name"; then
         REPLACED_DEPS="$REPLACED_DEPS $(get_installed_deps "$package_name")"
         if ! start_replacement "$package_name"; then
-            rm -rf "$temp_extract"
+            remove_extracted_files "$temp_extract"
             return 1
         fi
     fi
@@ -1354,7 +1372,7 @@ install_package_file() {
     deploy_extracted_package "$temp_extract" "$package_name" || result=1
 
     # Clean up
-    rm -rf "$temp_extract"
+    remove_extracted_files "$temp_extract"
 
     if [ $result -ne 0 ]; then
         restore_replaced_package
@@ -1385,14 +1403,14 @@ install_local_package_file() {
     # Create a temporary extraction directory
     local temp_extract="$TEMP_DIR/extract_$$"
     # Never mix in files left by an interrupted run that had the same process ID
-    rm -rf "$temp_extract"
+    remove_extracted_files "$temp_extract"
     mkdir -p "$temp_extract"
 
     # Extract the package to temporary directory
     if ! extract_archive "$pkg_file" "$temp_extract"; then
         print_error "Failed to extract: $pkg_file"
         print_error "Reason: $(get_failure_reason "$EXTRACT_ERROR")"
-        rm -rf "$temp_extract"
+        remove_extracted_files "$temp_extract"
         return 1
     fi
 
@@ -1419,7 +1437,7 @@ install_local_package_file() {
 
     if [ -z "$package_name" ]; then
         print_error "Could not determine package name from manifest or filename"
-        rm -rf "$temp_extract"
+        remove_extracted_files "$temp_extract"
         return 1
     fi
 
@@ -1429,12 +1447,12 @@ install_local_package_file() {
             print_warning "Package already installed: $package_name (forcing reinstall)"
             # Replace only the main package files (not dependencies)
             if ! start_replacement "$package_name"; then
-                rm -rf "$temp_extract"
+                remove_extracted_files "$temp_extract"
                 return 1
             fi
         else
             print_warning "Package already installed: $package_name (use --force to reinstall)"
-            rm -rf "$temp_extract"
+            remove_extracted_files "$temp_extract"
             return 0
         fi
     fi
@@ -1442,13 +1460,13 @@ install_local_package_file() {
     print_info "Extracting: $package_name"
 
     if ! deploy_extracted_package "$temp_extract" "$package_name"; then
-        rm -rf "$temp_extract"
+        remove_extracted_files "$temp_extract"
         restore_replaced_package
         return 1
     fi
 
     # Clean up
-    rm -rf "$temp_extract"
+    remove_extracted_files "$temp_extract"
 
     # Get package info from manifest for installed packages list
     local package_fullname="$package_name"
