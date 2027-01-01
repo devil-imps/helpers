@@ -14,6 +14,8 @@ TEMP_DIR="$LILITH_DIR/tmp"
 PACKAGESITE_FILE="$CACHE_DIR/packagesite.yaml"
 PACKAGESITE_TZST="$CACHE_DIR/packagesite.tzst"
 PACKAGE_INDEX_FILE="$CACHE_DIR/packages.tsv"
+LOCK_FILE="$LILITH_DIR/lock"
+ROLLBACK_DIR="$TEMP_DIR/rollback" # Old version of the package that is being replaced
 
 # Global variables
 REPO_URL=""
@@ -24,9 +26,11 @@ METADATA_CHECKED=0
 METADATA_MAX_AGE=1440 # Minutes after which install refreshes the metadata
 REPLACED_DEPS=""      # Dependencies of the old versions replaced by an update
 UPDATE_ALL=0          # Set when all installed packages are being updated
-DEPLOY_FAILED=0       # Set when copying package files failed
-UPDATE_SCOPE=""       # Installed packages that can be updated together with the requested one
-OUTDATED_DEPS=" "     # Old dependencies that the user was already warned about
+STOP_UPDATES=0        # Set when updating more packages makes no sense (e.g. the disk is full)
+LOCK_HELD=0
+RESTORE_FAILED=0
+UPDATE_SCOPE=""   # Installed packages that can be updated together with the requested one
+OUTDATED_DEPS=" " # Old dependencies that the user was already warned about
 
 # Color codes for output
 RED='\033[0;31m'
@@ -126,7 +130,86 @@ use_system_tools() {
 # Remove temporary files of this process
 #
 cleanup_temp_files() {
-    rm -rf "${TEMP_DIR:?}/extract_$$" "${TEMP_DIR:?}/extract_$$.pkg" "${TEMP_DIR:?}/extract_$$.rewrite"
+    rm -rf "${TEMP_DIR:?}/extract_$$" "${TEMP_DIR:?}/extract_$$.pkg" \
+        "${TEMP_DIR:?}/extract_$$.rewrite" "${TEMP_DIR:?}/extract_$$.taken"
+}
+
+#
+# Stop printing when nothing reads the output anymore (e.g. after "| head")
+#
+discard_output() {
+    exec >/dev/null 2>&1
+    # Flush the text that could not be written, because bash would add it to the output of $(...)
+    echo
+}
+
+#
+# Clean up when Lilith exits, also after an error or interruption
+#
+cleanup_on_exit() {
+    local pid
+
+    # Do not let another signal interrupt the cleanup
+    trap '' HUP INT TERM
+    trap discard_output PIPE
+
+    # First, because it frees space that restoring may need
+    cleanup_temp_files
+
+    if [ $LOCK_HELD -eq 1 ]; then
+        if [ $RESTORE_FAILED -eq 0 ]; then
+            restore_replaced_package
+        fi
+        # If the lock could not be written, the file can belong to another process
+        if read -r pid _ 2>/dev/null <"$LOCK_FILE" && [ "$pid" = "$$" ]; then
+            rm -f "$LOCK_FILE"
+        fi
+    fi
+}
+
+#
+# Make sure that only one Lilith process changes packages at a time
+#
+acquire_lock() {
+    local guard=() running status=0
+
+    if ! init_lilith_dir; then
+        return 1
+    fi
+
+    # The lock file contains the process ID and its start time, because the ID alone can be
+    # reused by another process after a crash. The guard makes checking and writing it atomic.
+    if command -v lockf >/dev/null 2>&1; then
+        guard=(lockf -k -s -t 10 "$LOCK_FILE.guard")
+    fi
+    # shellcheck disable=SC2016 # Expanded by the inner shell
+    running=$("${guard[@]}" /bin/sh -c '
+        start_time() { TZ=UTC LC_ALL=C ps -o lstart= -p "$1" | tr -s " " "_"; }
+        if [ -f "$1" ] && read -r pid started <"$1" && [ -n "$pid" ] &&
+            kill -0 "$pid" && [ "$(start_time "$pid")" = "$started" ]; then
+            echo "$pid"
+            exit 0
+        fi
+        echo "$2 $(start_time "$2")" >"$1"' sh "$LOCK_FILE" $$ 2>/dev/null) || status=$?
+
+    if [ -n "$running" ]; then
+        print_error "Another Lilith command is running (process $running). Try again when it finishes."
+        return 1
+    fi
+
+    # Exit code of lockf when another process holds the guard for too long
+    if [ $status -eq 75 ]; then
+        print_error "Another Lilith command is starting. Try again in a moment."
+        return 1
+    fi
+
+    if [ $status -ne 0 ]; then
+        # Do not block "lilith remove" when the disk is full
+        print_warning "Could not create the lock file, do not run another Lilith command at the same time"
+    fi
+
+    LOCK_HELD=1
+    return 0
 }
 
 #
@@ -196,8 +279,106 @@ get_abi_and_repo_url() {
 }
 
 #
+# Check if an error message says that there is no space for files
+#
+is_disk_full_error() {
+    # Not a here-string, because it can need a temporary file, which fails on a full disk
+    printf '%s\n' "$1" | grep -qiE 'no space left|quota exceeded'
+}
+
+#
+# Print the line that explains the failure from the output of fetch or tar
+#
+get_failure_reason() {
+    printf '%s\n' "$1" | awk '
+        /^[[:space:]]*$/ || /Removing leading/ || /Error exit delayed/ || /size of remote file is not known/ { next }
+        tolower($0) ~ /no space left|quota exceeded/ { disk = $0; exit }
+        /^fetch: / && fetch == "" { fetch = $0 }
+        other == "" { other = $0 }
+        END {
+            reason = "unknown error"
+            if (other != "") reason = other
+            if (fetch != "") reason = fetch
+            if (disk != "") reason = disk
+            print reason
+        }'
+}
+
+#
+# Switch only the messages to English (see is_disk_full_error), because with LC_ALL=C
+# tar fails on file names with national characters
+#
+use_english_messages() {
+    export LC_CTYPE="${LC_ALL:-${LC_CTYPE:-}}" LC_MESSAGES=C
+    unset LC_ALL
+}
+
+#
+# Extract an archive to a directory. On failure, EXTRACT_ERROR contains the messages of tar.
+#
+extract_archive() {
+    local archive="$1"
+    local directory="$2"
+
+    EXTRACT_ERROR=$(use_english_messages && tar -xf "$archive" -C "$directory" 2>&1)
+}
+
+#
+# Run a command that changes files of a package (in a subshell, so it cannot set variables)
+# On failure, STEP_ERROR contains the reason, and no more packages are updated if the disk is full
+#
+run_file_step() {
+    local messages status=0
+
+    # Only errors are captured, other messages are printed as usual
+    { messages=$(use_english_messages && "$@" 2>&1 >&3) || status=$?; } 3>&1
+
+    if [ $status -eq 0 ]; then
+        if [ -n "$messages" ]; then
+            printf '%s\n' "$messages" >&2
+        fi
+        return 0
+    fi
+
+    STEP_ERROR=$(get_failure_reason "$messages")
+    if is_disk_full_error "$messages"; then
+        STOP_UPDATES=1
+    fi
+    return 1
+}
+
+#
+# Download a file. On failure, DOWNLOAD_ERROR contains the reason.
+#
+download_file() {
+    local output_file="$1"
+    local url="$2"
+    local expected_size="${3:-}"
+    local messages actual_size
+
+    DOWNLOAD_ERROR=""
+    # English messages, because is_disk_full_error has to recognize them
+    if ! messages=$(LC_ALL=C fetch -o "$output_file" "$url" 2>&1); then
+        DOWNLOAD_ERROR=$(get_failure_reason "$messages")
+        rm -f "$output_file"
+        return 1
+    fi
+
+    if [ -n "$expected_size" ]; then
+        actual_size=$(wc -c <"$output_file" | tr -d ' ')
+        if [ "$actual_size" != "$expected_size" ]; then
+            DOWNLOAD_ERROR="wrong file size: $actual_size bytes instead of $expected_size"
+            rm -f "$output_file"
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
+#
 # Build a small index of the metadata, because reading the full file for every lookup is slow
-# Columns: name, version, path, dependencies, provided libraries (lists are space-separated)
+# Columns: name, version, path, dependencies, provided libraries, file size (lists are space-separated)
 #
 build_package_index() {
     local metadata_file="$1"
@@ -206,7 +387,7 @@ build_package_index() {
     # Library names with a suffix are 32-bit or Linux libraries (e.g. libgcc_s.so.1:32 in gcc14),
     # which native packages do not use
     if ! jq -r '[.name, .version, .path, (.deps // {} | keys | join(" ")),
-        (.shlibs_provided // [] | map(select(contains(":") | not)) | join(" "))] | @tsv' "$metadata_file" >"$temp_index" ||
+        (.shlibs_provided // [] | map(select(contains(":") | not)) | join(" ")), .pkgsize] | @tsv' "$metadata_file" >"$temp_index" ||
         [ ! -s "$temp_index" ]; then
         print_error "Failed to index package metadata"
         rm -f "$temp_index"
@@ -239,15 +420,22 @@ update_packagesite() {
         print_info "Downloading package metadata from: $packagesite_url"
     fi
 
-    if ! fetch -o "$packagesite_file" "$packagesite_url" 2>/dev/null; then
+    if ! download_file "$packagesite_file" "$packagesite_url"; then
+        local first_error="$DOWNLOAD_ERROR"
+        if is_disk_full_error "$first_error"; then
+            print_error "Failed to download package metadata: $first_error"
+            return 1
+        fi
+
         if [ $METADATA_UPDATED -eq 0 ]; then
-            print_info "packagesite.pkg not found, trying old format (packagesite.tzst)..."
+            print_info "Could not download packagesite.pkg, trying old format (packagesite.tzst)..."
         fi
 
         packagesite_url="${REPO_URL}/../packagesite.tzst"
 
-        if ! fetch -o "$PACKAGESITE_TZST" "$packagesite_url" 2>/dev/null; then
+        if ! download_file "$PACKAGESITE_TZST" "$packagesite_url"; then
             print_error "Failed to download packagesite (tried both .pkg and .tzst formats)"
+            print_error "Reason: $first_error"
             return 1
         fi
 
@@ -370,6 +558,7 @@ parse_package_info() {
     path) get_index_column "$package_name" 3 ;;
     deps) get_index_column "$package_name" 4 ;;
     shlibs_provided) get_index_column "$package_name" 5 ;;
+    pkgsize) get_index_column "$package_name" 6 ;;
     *) return 1 ;;
     esac
 }
@@ -567,6 +756,23 @@ is_package_in_system() {
 }
 
 #
+# Add or replace the line of a package in the installed list
+#
+set_installed_entry() {
+    local package_name="$1"
+    local entry="$2"
+    local temp_file="${INSTALLED_PACKAGES_FILE}.tmp"
+
+    # Keep the current list if the new one could not be written completely
+    if ! { awk -F: -v pkg="$package_name" '($1 "") != pkg' "$INSTALLED_PACKAGES_FILE" &&
+        printf '%s\n' "$entry"; } >"$temp_file" || ! mv -f "$temp_file" "$INSTALLED_PACKAGES_FILE"; then
+        print_error "Failed to update installed packages list"
+        rm -f "$temp_file"
+        return 1
+    fi
+}
+
+#
 # Add package to installed list
 #
 add_to_installed() {
@@ -585,9 +791,7 @@ add_to_installed() {
         origin=$(jq -r '.origin // "N/A"' "$manifest_file" 2>/dev/null)
     fi
 
-    if ! is_package_installed "$package_name"; then
-        echo "${package_name}:${version}:${comment}:${origin}" >>"$INSTALLED_PACKAGES_FILE"
-    fi
+    set_installed_entry "$package_name" "${package_name}:${version}:${comment}:${origin}"
 }
 
 #
@@ -726,6 +930,281 @@ rewrite_package_paths() {
 }
 
 #
+# Create a directory (with its parents) like in another place, with the same permissions,
+# because private directories must not become readable for other users
+#
+copy_directory() {
+    local rest="$1/"
+    local source_root="$2"
+    local target_root="$3"
+    local current="" mode
+
+    while [ -n "$rest" ]; do
+        current="$current/${rest%%/*}"
+        rest="${rest#*/}"
+        if [ ! -d "$target_root$current" ]; then
+            mkdir "$target_root$current" || return 1
+            if mode=$(stat -L -f %Lp "$source_root$current" 2>/dev/null); then
+                chmod "$mode" "$target_root$current"
+            fi
+        fi
+    done
+    return 0
+}
+
+#
+# Move the installed version of a package aside, so that it can be restored if the new one
+# cannot be installed. Moving needs almost no disk space.
+#
+start_replacement() {
+    local package_name="$1"
+    local manifest_file="$MANIFESTS_DIR/${package_name}.manifest"
+
+    if [ ! -f "$manifest_file" ]; then
+        print_warning "No manifest found for $package_name, its old files cannot be removed or restored"
+        return 0
+    fi
+
+    # The name is written last, because it marks the saved information as complete
+    if ! { mkdir -p "$ROLLBACK_DIR/files" &&
+        cp "$manifest_file" "$ROLLBACK_DIR/manifest" &&
+        awk -F: -v pkg="$package_name" '($1 "") == pkg' "$INSTALLED_PACKAGES_FILE" >"$ROLLBACK_DIR/entry" &&
+        echo "$package_name" >"$ROLLBACK_DIR/name"; }; then
+        print_error "Failed to prepare replacing $package_name (check free space and quota)"
+        STOP_UPDATES=1
+        rm -rf "$ROLLBACK_DIR"
+        return 1
+    fi
+
+    if ! run_file_step remove_package_files "$package_name" "$ROLLBACK_DIR/files"; then
+        print_error "Failed to move old files of: $package_name"
+        print_error "Reason: $STEP_ERROR"
+        restore_replaced_package
+        return 1
+    fi
+
+    # Dead symlinks stay for now, because other packages can have their own symlinks
+    # to files of this package, which work again once the new version is copied
+    rm -f "$manifest_file"
+    return 0
+}
+
+#
+# Delete the old version after the new one has been installed
+#
+finish_replacement() {
+    if [ -d "$ROLLBACK_DIR" ]; then
+        # Rename first, so that a partly deleted version is never restored
+        rm -rf "$ROLLBACK_DIR.done"
+        if mv "$ROLLBACK_DIR" "$ROLLBACK_DIR.done"; then
+            rm -rf "$ROLLBACK_DIR.done"
+        else
+            # Without the name, the old version is not restored over the new one
+            rm -f "$ROLLBACK_DIR/name"
+            rm -rf "$ROLLBACK_DIR"
+        fi
+    fi
+}
+
+#
+# Restore the version saved by start_replacement, if there is one
+# It can be interrupted at any point and started again by the next Lilith command
+#
+restore_replaced_package() {
+    local package_name manifest_file items item target entry
+    local failed=0
+
+    if [ ! -s "$ROLLBACK_DIR/name" ]; then
+        rm -rf "$ROLLBACK_DIR"
+        return 0
+    fi
+
+    package_name=$(cat "$ROLLBACK_DIR/name")
+    manifest_file="$MANIFESTS_DIR/${package_name}.manifest"
+    print_info "Restoring the previous version of: $package_name"
+
+    # Remove files of the new version. The same manifest means that they are not there yet,
+    # or that they have the same names and are overwritten below.
+    if [ -f "$ROLLBACK_DIR/manifest" ] && [ -f "$manifest_file" ]; then
+        if ! cmp -s "$manifest_file" "$ROLLBACK_DIR/manifest"; then
+            remove_package_files "$package_name"
+        fi
+        # From now on, files with the names from this manifest are the restored ones
+        rm -f "$manifest_file"
+    fi
+
+    # Get the whole list first, because the files are moved away from the searched directory
+    items=$(find "$ROLLBACK_DIR/files" -mindepth 1 2>/dev/null)
+    while IFS= read -r item; do
+        [ -n "$item" ] || continue
+        target="$LILITH_DIR/${item#"$ROLLBACK_DIR"/files/}"
+        if [ -d "$item" ] && [ ! -L "$item" ]; then
+            copy_directory "${item#"$ROLLBACK_DIR"/files/}" "$ROLLBACK_DIR/files" "$LILITH_DIR" || failed=1
+        else
+            # mv would follow a symlink to a directory
+            if [ -L "$target" ]; then
+                rm -f "$target"
+            fi
+            mv -f "$item" "$target" || failed=1
+        fi
+    done < <(printf '%s\n' "$items")
+
+    entry=$(cat "$ROLLBACK_DIR/entry")
+    if [ -n "$entry" ] && ! grep -qxF -- "$entry" "$INSTALLED_PACKAGES_FILE"; then
+        set_installed_entry "$package_name" "$entry" || failed=1
+    fi
+
+    if [ $failed -eq 0 ] && [ -f "$ROLLBACK_DIR/manifest" ]; then
+        mv -f "$ROLLBACK_DIR/manifest" "$manifest_file" || failed=1
+    fi
+
+    if [ $failed -ne 0 ]; then
+        RESTORE_FAILED=1
+        # Another update would overwrite the saved files
+        STOP_UPDATES=1
+        print_error "Could not restore $package_name. Its files are kept in $ROLLBACK_DIR"
+        print_error "Free some space and run any Lilith command that changes packages to try again"
+        return 1
+    fi
+
+    # Symlinks created for libraries of the new version are dead now
+    create_library_symlinks
+
+    finish_replacement
+    print_warning "The previous version is installed again: $package_name"
+    return 0
+}
+
+#
+# Restore a package if an earlier Lilith process was killed while replacing it
+#
+recover_interrupted_replacement() {
+    # Files left by killed processes. First, because it frees space that restoring may need.
+    rm -rf "${TEMP_DIR:?}"/extract_* "$ROLLBACK_DIR.done"
+
+    if [ -s "$ROLLBACK_DIR/name" ]; then
+        print_warning "The last Lilith command was interrupted while replacing a package"
+    fi
+    restore_replaced_package
+}
+
+#
+# Warn about files that will be overwritten, although they belong to other installed packages
+# During an update these files are saved too, so that they can be restored if it fails
+#
+handle_file_conflicts() {
+    local package_root="$1"
+    local package_name="$2"
+    local conflicts conflict path parent new_file old_file backup_path owner owners=""
+    local count=0 examples="" updated_next=""
+
+    # Lines with: owner, path (tab-separated)
+    conflicts=$(awk '
+        FILENAME == ARGV[1] {
+            tab = index($0, "\t")
+            path = substr($0, tab + 1)
+            if (!(path in owners)) owners[path] = substr($0, 1, tab - 1)
+            next
+        }
+        $0 in owners { print owners[$0] "\t" $0 }' \
+        <(list_file_owners "$package_name") \
+        <(cd "$package_root" && find . \( -type f -o -type l \) | sed 's|^\.|/usr/local|'))
+
+    while IFS= read -r conflict; do
+        [ -n "$conflict" ] || continue
+        owner="${conflict%%$'\t'*}"
+        path="${conflict#*$'\t'}"
+        new_file="$package_root${path#/usr/local}"
+        old_file="$LILITH_DIR${path#/usr/local}"
+
+        # Save also the same files, because a failed copy can damage them
+        if [ -s "$ROLLBACK_DIR/name" ] && { [ -L "$old_file" ] || [ -f "$old_file" ]; }; then
+            backup_path="$ROLLBACK_DIR/files${path#/usr/local}"
+            parent="${path#/usr/local/}"
+            if [[ $parent == */* ]]; then
+                copy_directory "${parent%/*}" "$LILITH_DIR" "$ROLLBACK_DIR/files" || return 1
+            fi
+            mv -f "$old_file" "$backup_path" || return 1
+            old_file="$backup_path"
+        fi
+
+        # Nothing changes if the file is missing or the same
+        if [ -L "$new_file" ] || [ -L "$old_file" ]; then
+            if [ ! -L "$old_file" ] && [ ! -e "$old_file" ] || [ "$(readlink "$new_file")" = "$(readlink "$old_file")" ]; then
+                continue
+            fi
+        elif [ ! -e "$old_file" ] || cmp -s "$new_file" "$old_file"; then
+            continue
+        fi
+
+        if [[ " $updated_next " == *" $owner "* ]]; then
+            continue
+        fi
+        if [[ " $owners " != *" $owner "* ]]; then
+            # During an update, a file can move from an old version that is updated next
+            if { [ $UPDATE_ALL -eq 1 ] || [[ " ${INSTALL_STACK:-} " == *" $owner "* ]]; } && is_package_outdated "$owner"; then
+                updated_next="$updated_next $owner"
+                # Saved in a file, because this runs in a subshell (see warn_about_taken_files)
+                echo "$owner $package_name" >>"$TEMP_DIR/extract_$$.taken"
+                continue
+            fi
+            owners="${owners:+$owners }$owner"
+        fi
+
+        count=$((count + 1))
+        if [ $count -le 3 ]; then
+            examples="$examples ${path#/usr/local/}"
+        fi
+        # Not a here-string, because it can need a temporary file, which fails on a full disk
+    done < <(printf '%s\n' "$conflicts")
+
+    if [ $count -gt 0 ]; then
+        if [ $count -gt 3 ]; then
+            examples="$examples and $((count - 3)) more"
+        fi
+        print_warning "$package_name overwrites files of other installed packages ($owners):$examples"
+    fi
+    return 0
+}
+
+#
+# Warn about packages that were expected to be updated after another package took over
+# their files (see handle_file_conflicts), but are still at the old version
+#
+warn_about_taken_files() {
+    local taken_file="$TEMP_DIR/extract_$$.taken"
+    local owner new_owner
+
+    [ -f "$taken_file" ] || return 0
+    while read -r owner new_owner; do
+        # If the other package was not updated either, its update did not change the files
+        if is_package_installed "$owner" && is_package_outdated "$owner" &&
+            is_package_installed "$new_owner" && ! is_package_outdated "$new_owner"; then
+            print_warning "$owner was not updated, but $new_owner has overwritten some of its files, so it may stop working"
+        fi
+    done <"$taken_file"
+}
+
+#
+# Remove a package from the installed list after a failed update, if its old version had
+# no manifest and could not be saved, so its files are lost
+#
+forget_unsaved_package() {
+    if [ ! -s "$ROLLBACK_DIR/name" ] && is_package_installed "$1"; then
+        remove_from_installed "$1"
+        print_error "The old version could not be restored, install the package again: $1"
+    fi
+}
+
+#
+# Copy files to ~/.lilith, preserving directory structure
+#
+copy_package_files() {
+    (cd "$1" && tar -cf - .) | (cd "$LILITH_DIR" && tar -xf -)
+    [ "${PIPESTATUS[*]}" = "0 0" ]
+}
+
+#
 # Save the manifest and copy the files of an extracted package to ~/.lilith
 #
 deploy_extracted_package() {
@@ -736,20 +1215,22 @@ deploy_extracted_package() {
 
     # Save the manifest file for future removal
     if [ -f "$temp_extract/+MANIFEST" ]; then
-        cp "$temp_extract/+MANIFEST" "$manifest_file" || failed=1
+        run_file_step cp "$temp_extract/+MANIFEST" "$manifest_file" || failed=1
     fi
 
     if [ $failed -eq 0 ] && [ -d "$temp_extract/usr/local" ]; then
         # Some files may be unreadable even for the owner (e.g. mode 4111), and cannot be copied then
         chmod -R u+rX "$temp_extract/usr/local"
-        rewrite_package_paths "$temp_extract/usr/local" || failed=1
+        run_file_step rewrite_package_paths "$temp_extract/usr/local" || failed=1
+    fi
+
+    if [ $failed -eq 0 ] && [ -d "$temp_extract/usr/local" ]; then
+        run_file_step handle_file_conflicts "$temp_extract/usr/local" "$package_name" || failed=1
     fi
 
     # Move files from usr/local/* to ~/.lilith/*
     if [ $failed -eq 0 ] && [ -d "$temp_extract/usr/local" ]; then
-        # Copy files, preserving directory structure
-        (cd "$temp_extract/usr/local" && tar -cf - .) | (cd "$LILITH_DIR" && tar -xf -)
-        if [ "${PIPESTATUS[*]}" = "0 0" ]; then
+        if run_file_step copy_package_files "$temp_extract/usr/local"; then
             # Create symlinks for shared libraries in subdirectories
             create_library_symlinks
         else
@@ -758,17 +1239,42 @@ deploy_extracted_package() {
     fi
 
     if [ $failed -ne 0 ]; then
-        DEPLOY_FAILED=1
-        print_error "Failed to copy files for: $package_name (check free space and quota)"
+        print_error "Failed to copy files for: $package_name"
+        print_error "Reason: $STEP_ERROR"
         # Do not leave a partially copied package behind
         if [ -f "$manifest_file" ]; then
             remove_package_files "$package_name"
             rm -f "$manifest_file"
+            forget_unsaved_package "$package_name"
         fi
         return 1
     fi
 
     return 0
+}
+
+#
+# Add a copied package to the installed list, which completes its installation
+#
+record_installed_package() {
+    local package_fullname="$1"
+    local package_name="$2"
+
+    if add_to_installed "$package_fullname" "$package_name"; then
+        finish_replacement
+        return 0
+    fi
+
+    print_error "Failed to save the installation of: $package_name (check free space and quota)"
+    STOP_UPDATES=1
+    if [ -s "$ROLLBACK_DIR/name" ]; then
+        restore_replaced_package
+    else
+        remove_package_files "$package_name"
+        rm -f "$MANIFESTS_DIR/${package_name}.manifest"
+        forget_unsaved_package "$package_name"
+    fi
+    return 1
 }
 
 #
@@ -801,8 +1307,14 @@ install_package_file() {
 
     print_info "Downloading: $package_name ($package_filename)"
 
-    if ! fetch -o "$temp_package" "$package_url" 2>/dev/null; then
+    if ! download_file "$temp_package" "$package_url" "$(parse_package_info "$package_name" "pkgsize")"; then
         print_warning "Failed to download: $package_filename from $package_url"
+        print_warning "Reason: $DOWNLOAD_ERROR"
+        if is_disk_full_error "$DOWNLOAD_ERROR"; then
+            # Trying again cannot help
+            STOP_UPDATES=1
+            return 1
+        fi
         return 2
     fi
 
@@ -815,23 +1327,27 @@ install_package_file() {
     mkdir -p "$temp_extract"
 
     # Extract the package to temporary directory
-    if ! tar -xf "$temp_package" -C "$temp_extract" 2>/dev/null; then
+    if ! extract_archive "$temp_package" "$temp_extract"; then
         print_error "Failed to extract: $package_filename"
+        print_error "Reason: $(get_failure_reason "$EXTRACT_ERROR")"
+        if is_disk_full_error "$EXTRACT_ERROR"; then
+            STOP_UPDATES=1
+        fi
         rm -rf "$temp_extract"
         rm -f "$temp_package"
         return 1
     fi
 
+    # Free the space now, because the old version is kept until the new one is copied
+    rm -f "$temp_package"
+
     # When updating, remove the old version only now that the new one is ready
     if is_package_installed "$package_name"; then
         REPLACED_DEPS="$REPLACED_DEPS $(get_installed_deps "$package_name")"
-        if ! remove_package_files "$package_name"; then
-            print_warning "Failed to remove some existing files for: $package_name"
+        if ! start_replacement "$package_name"; then
+            rm -rf "$temp_extract"
+            return 1
         fi
-        remove_from_installed "$package_name"
-        # Do not remove dead symlinks yet, because other packages can have their own symlinks
-        # to files of this package, which work again once the new version is copied
-        rm -f "$MANIFESTS_DIR/${package_name}.manifest"
     fi
 
     local result=0
@@ -840,7 +1356,9 @@ install_package_file() {
     # Clean up
     rm -rf "$temp_extract"
 
-    rm -f "$temp_package"
+    if [ $result -ne 0 ]; then
+        restore_replaced_package
+    fi
     return $result
 }
 
@@ -871,8 +1389,9 @@ install_local_package_file() {
     mkdir -p "$temp_extract"
 
     # Extract the package to temporary directory
-    if ! tar -xf "$pkg_file" -C "$temp_extract" 2>/dev/null; then
+    if ! extract_archive "$pkg_file" "$temp_extract"; then
         print_error "Failed to extract: $pkg_file"
+        print_error "Reason: $(get_failure_reason "$EXTRACT_ERROR")"
         rm -rf "$temp_extract"
         return 1
     fi
@@ -908,15 +1427,11 @@ install_local_package_file() {
     if is_package_installed "$package_name"; then
         if [ "$force" -eq 1 ]; then
             print_warning "Package already installed: $package_name (forcing reinstall)"
-            # Remove only the main package files (not dependencies)
-            print_info "Removing existing package files: $package_name"
-            if ! remove_package_files "$package_name"; then
-                print_warning "Failed to remove some existing files for: $package_name"
+            # Replace only the main package files (not dependencies)
+            if ! start_replacement "$package_name"; then
+                rm -rf "$temp_extract"
+                return 1
             fi
-            # Remove from installed list
-            remove_from_installed "$package_name"
-            # Remove manifest file
-            rm -f "$MANIFESTS_DIR/${package_name}.manifest"
         else
             print_warning "Package already installed: $package_name (use --force to reinstall)"
             rm -rf "$temp_extract"
@@ -928,6 +1443,7 @@ install_local_package_file() {
 
     if ! deploy_extracted_package "$temp_extract" "$package_name"; then
         rm -rf "$temp_extract"
+        restore_replaced_package
         return 1
     fi
 
@@ -945,7 +1461,7 @@ install_local_package_file() {
         fi
     fi
 
-    add_to_installed "$package_fullname" "$package_name"
+    record_installed_package "$package_fullname" "$package_name" || return 1
     rm -f "$MANIFESTS_DIR/${package_name}.auto"
 
     print_success "Successfully installed from local file: $package_name"
@@ -1205,7 +1721,7 @@ cmd_install() {
         return 1
     fi
 
-    add_to_installed "$package_fullname" "$package_name"
+    record_installed_package "$package_fullname" "$package_name" || return 1
 
     if [ $was_installed -eq 0 ]; then
         if [ $as_dep -eq 1 ]; then
@@ -1321,8 +1837,8 @@ update_all_packages() {
             # An empty stack, because every package here is a separate installation
             if ! INSTALL_STACK="" cmd_install --upgrade "$name"; then
                 failed="$failed $name"
-                # The old version is already removed at this point, so do not risk other packages
-                if [ $DEPLOY_FAILED -eq 1 ]; then
+                # The same problem would affect the other packages too
+                if [ $STOP_UPDATES -eq 1 ]; then
                     stopped=1
                     break
                 fi
@@ -1332,8 +1848,7 @@ update_all_packages() {
         updated="$updated$name "
     done 3<<<"$changes"
 
-    # Keep everything after a failed copy, the lost package may still need it
-    # (also symlinks of other packages to its files)
+    # Keep everything when updating stopped, because it can be continued later
     if [ $stopped -eq 0 ]; then
         remove_orphaned_deps "$(tr ' ' '\n' <<<"$REPLACED_DEPS" | sort -u)" 1
         remove_dead_symlinks
@@ -1353,14 +1868,10 @@ update_all_packages() {
             fi
         done
     done 3<<<"$changes"
+    warn_about_taken_files
 
     if [ $stopped -eq 1 ]; then
-        while IFS=$'\t' read -r status name installed available <&3; do
-            if [ "$status" = "outdated" ] && ! is_package_installed "$name"; then
-                print_error "Package was removed, but its new version could not be copied: $name (free some space and run 'lilith install $name')"
-            fi
-        done 3<<<"$changes"
-        print_error "Stopped updating to protect the remaining packages"
+        print_error "Stopped updating, because files could not be saved. Free some space and run 'lilith update --all' again"
         return 1
     fi
 
@@ -1474,6 +1985,7 @@ cmd_update() {
     # The old version is replaced only after the new one has been downloaded
     if ! cmd_install --upgrade "$package_name"; then
         print_error "Failed to install new version"
+        warn_about_taken_files
         return 1
     fi
 
@@ -1570,18 +2082,48 @@ remove_orphaned_deps() {
 }
 
 #
+# Decode paths from manifests, where pkg writes "%" and bytes outside of ASCII as %xx
+#
+decode_manifest_paths() {
+    # LC_ALL=C, because %c has to print single bytes
+    LC_ALL=C awk '
+        BEGIN { for (i = 1; i < 256; i++) code[sprintf("%02x", i)] = i }
+        {
+            decoded = ""
+            while (match($0, /%[0-9A-Fa-f][0-9A-Fa-f]/)) {
+                decoded = decoded substr($0, 1, RSTART - 1) sprintf("%c", code[tolower(substr($0, RSTART + 1, 2))])
+                $0 = substr($0, RSTART + 3)
+            }
+            print decoded $0
+        }'
+}
+
+#
+# List files of all installed packages except the given one, as lines with: package, path (tab-separated)
+#
+list_file_owners() {
+    find "$MANIFESTS_DIR" -type f -name '*.manifest' ! -name "$1.manifest" \
+        -exec jq -r '(input_filename | split("/") | last | rtrimstr(".manifest")) as $owner |
+            .files | if type == "array" then .[].key else objects | keys[] end | "\($owner)\t\(.)"' {} + 2>/dev/null |
+        decode_manifest_paths
+}
+
+#
 # List files of all installed packages except the given one
 #
 list_files_of_other_packages() {
     find "$MANIFESTS_DIR" -type f -name '*.manifest' ! -name "$1.manifest" \
-        -exec jq -r '.files | if type == "array" then .[].key else objects | keys[] end' {} + 2>/dev/null
+        -exec jq -r '.files | if type == "array" then .[].key else objects | keys[] end' {} + 2>/dev/null |
+        decode_manifest_paths
 }
 
 #
 # Remove package files using manifest
+# If a backup directory is given, files are moved there instead, and any failure stops it
 #
 remove_package_files() {
     local package_name="$1"
+    local backup_dir="${2:-}"
     local manifest_file="$MANIFESTS_DIR/${package_name}.manifest"
     local file_path
 
@@ -1605,10 +2147,23 @@ remove_package_files() {
         # Convert /usr/local path to ~/.lilith path
         local lilith_path="$LILITH_DIR${file_path#/usr/local}"
 
+        local relative_path="${file_path#/usr/local/}"
+        local backup_path="$backup_dir/$relative_path"
+
         # Check for symlinks separately, their target may already be removed
         if [ -L "$lilith_path" ] || [ -f "$lilith_path" ]; then
-            rm -f "$lilith_path" 2>/dev/null
+            if [ -n "$backup_dir" ]; then
+                if [ ! -d "${backup_path%/*}" ]; then
+                    copy_directory "${relative_path%/*}" "$LILITH_DIR" "$backup_dir" || return 1
+                fi
+                mv -f "$lilith_path" "$backup_path" || return 1
+            else
+                rm -f "$lilith_path" 2>/dev/null
+            fi
         elif [ -d "$lilith_path" ]; then
+            if [ -n "$backup_dir" ]; then
+                copy_directory "$relative_path" "$LILITH_DIR" "$backup_dir" || return 1
+            fi
             # Only remove directory if it's empty
             rmdir "$lilith_path" 2>/dev/null || true
         fi
@@ -1619,6 +2174,7 @@ remove_package_files() {
             parent="${parent%/*}"
         done
     done < <(jq -r '[(.files, .directories) | if type == "array" then .[].key else objects | keys[] end] | sort | reverse[]' "$manifest_file" 2>/dev/null |
+        decode_manifest_paths |
         awk 'FILENAME == ARGV[1] { kept[$0]; next } !($0 in kept)' <(list_files_of_other_packages "$package_name") -)
 
     return 0
@@ -2017,8 +2573,28 @@ main() {
         exit 1
     fi
 
-    trap cleanup_temp_files EXIT
+    trap cleanup_on_exit EXIT
     trap 'exit 1' HUP INT TERM
+    trap 'discard_output; exit 1' PIPE
+
+    # Commands that change files need the lock, but not if they only show help
+    local needs_lock=0 arg
+    case "${1:-help}" in
+    install | install-local | update | outdated | remove)
+        needs_lock=1
+        for arg in "$@"; do
+            case "$arg" in
+            -h | --help) needs_lock=0 ;;
+            esac
+        done
+        ;;
+    # These have no help and ignore arguments
+    update-metadata | fix-symlinks) needs_lock=1 ;;
+    esac
+    if [ $needs_lock -eq 1 ]; then
+        acquire_lock || exit 1
+        recover_interrupted_replacement || exit 1
+    fi
 
     case "${1:-help}" in
     install)

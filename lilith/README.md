@@ -70,6 +70,10 @@ COMMANDS:
 - Extracted files are placed in `~/.lilith` directories (bin, lib, etc.)
 - `/usr/local` paths are changed to `~/.lilith` in script interpreters (`#!` lines) and pkg-config (`.pc`) files
 - `lilith install` refreshes package metadata older than a day, and retries a failed download once
+- Downloaded packages are checked against the file size from the repository
+- If an update fails or is interrupted, the previous version is restored (after a crash, by the next command that changes packages)
+- Only one command that changes packages can run at a time
+- Lilith warns when a package overwrites different files of another installed package
 - Metadata and manifests are stored for tracking and removal
 
 ## Limitations
