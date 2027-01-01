@@ -48,6 +48,41 @@ Backups will be saved in `~/backups-mysql/` as compressed files with the date in
 
 Only the newest backup of each database is kept by default. To keep more daily backups, for example 7, edit `BACKUPS_TO_KEEP` in `backup.sh` (at least 1). Old backups are deleted only after a new one succeeds, and backups of databases that no longer exist are never deleted.
 
+## Restoring a backup
+Every backup contains the name of its database, so a normal import **overwrites the live database**. Restore into a test database first, and replace the live one only when you need to.
+
+Copy the backup to another place before you start, because the next successful run of the script can delete it:
+```sh
+cp ~/backups-mysql/mXXXX_database.2027-01-31.sql.gz ~/restore.sql.gz
+```
+
+### Into a test database
+1. Create a test database with its own user. This user has no access to the live database, so a mistake cannot change it.
+    ```sh
+    devil mysql db add restore restore
+    ```
+
+2. Import the backup. `sed` removes the name of the live database and the owner of triggers, events, views and routines, which the test user is not allowed to set.
+    ```sh
+    gunzip -c ~/restore.sql.gz |
+        LC_ALL=C sed -E -e '/^CREATE DATABASE /d' -e '/^USE `/d' -e '/^(CREATE|\/\*!)/s/DEFINER=`[^`]*`@`[^`]*`//' |
+        mysql -h mysqlX.mydevil.net -u mXXXX_restore -p mXXXX_restore
+    ```
+
+3. Check the data, then delete the test database and its user:
+    ```sh
+    devil mysql db del mXXXX_restore
+    devil mysql user del mXXXX_restore
+    rm ~/restore.sql.gz
+    ```
+
+### Into the live database
+**This replaces all tables that are in the backup, and changes made after the backup are lost.** Stop the website first, and use the login of the database owner, not the backup user:
+```sh
+gunzip -c ~/restore.sql.gz | mysql -h mysqlX.mydevil.net -u mXXXX_owner -p
+```
+Tables created after the backup are not removed.
+
 ## Example .my.cnf
 ```
 [client]
