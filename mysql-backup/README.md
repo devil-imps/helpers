@@ -8,7 +8,8 @@ Script that automates the backup of MySQL databases on devil servers ([MyDevil.n
 - Enumerates all databases using devil2.sock
 - Grants backup privileges to the backup user
 - Fetches user databases
-- Backs up and compresses each database into `.sql.gz` files
+- Backs up and compresses each database, including triggers and events, into `.sql.gz` files
+- Warns and exits with status 1 when triggers, events or stored routines cannot be backed up
 - Revokes backup privileges after backup (that's why the best idea is to create a dedicated backup user for example mXXXX_backups)
 
 ## Installation
@@ -29,6 +30,9 @@ Script that automates the backup of MySQL databases on devil servers ([MyDevil.n
     ```sh
     # Copy example file
     cp ~/.helpers/mysql-backup/.my.cnf-example ~/.helpers/mysql-backup/.my.cnf
+
+    # The file contains a password, so make it readable only by you
+    chmod 600 ~/.helpers/mysql-backup/.my.cnf
 
     # Edit file and fill all fields with your server data
     nano ~/.helpers/mysql-backup/.my.cnf
@@ -52,3 +56,8 @@ password = STRONG_PASSWORD_HERE
 ## Troubleshooting
 - If you see errors about missing `.my.cnf`, ensure it is present in the script directory.
 - If no databases are found, check your credentials and privileges.
+- If you see `No TRIGGER/EVENT/EXECUTE privilege`, devil did not grant that privilege. Check the `Privilege response` lines above the warning.
+- If you see `cannot read these stored routines`, the routines belong to another MySQL user. MySQL shows their code only to that user, so export them with the owner's login:
+    ```sh
+    mysqldump -h mysqlX.mydevil.net -u OWNER -p --no-tablespaces --no-data --no-create-info --skip-triggers --routines DATABASE > routines.sql
+    ```
