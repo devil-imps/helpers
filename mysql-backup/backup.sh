@@ -59,7 +59,10 @@ delete_old_backups() {
     fi
 
     # The names contain the date, so they are sorted from the oldest to the newest
-    local backups=("$BACKUP_DIR/$1".[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].sql.gz)
+    local backups=() file
+    for file in "$BACKUP_DIR/$1".[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].sql.gz; do
+        backups+=("$file")
+    done
     local excess=$((${#backups[@]} - BACKUPS_TO_KEEP))
     local i
 
