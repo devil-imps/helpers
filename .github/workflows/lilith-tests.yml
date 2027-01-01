@@ -1,0 +1,34 @@
+name: Lilith Tests
+
+on:
+  - push
+  - pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  lilith-tests:
+    name: Lilith Tests on FreeBSD
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Devil servers use FreeBSD, so run the tests in a FreeBSD virtual machine
+      - name: Run the tests
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
+        with:
+          release: "14"
+          copyback: false
+          prepare: |
+            pkg install -y bash jq zstd
+          run: |
+            set -e
+            # The virtual machine uses root, but Lilith is for users without root privileges
+            pw useradd tester -m
+            cp -R lilith /home/tester/lilith
+            chown -R tester /home/tester/lilith
+            su -l tester -c 'bash lilith/tests/run_tests.sh'

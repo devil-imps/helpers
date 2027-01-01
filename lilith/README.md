@@ -83,5 +83,15 @@ COMMANDS:
 - If you see errors about missing tools, install them using your system's package manager
 - For metadata issues, run `lilith update-metadata`
 
+## Tests
+The tests use a fake package repository and a temporary home directory, so they need no network and never touch your `~/.lilith`. They need `jq`, `zstd` and BSD tools (FreeBSD or macOS), and run in CI on FreeBSD after every push.
+```sh
+# Run all tests
+lilith/tests/run_tests.sh
+
+# Run only some groups, for example
+lilith/tests/run_tests.sh install update_all
+```
+
 ---
 For more details, see comments in `lilith.sh`.
