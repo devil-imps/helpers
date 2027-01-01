@@ -9,7 +9,7 @@ Script that automates the backup of MySQL databases on devil servers ([MyDevil.n
 - Grants backup privileges to the backup user
 - Fetches user databases
 - Backs up and compresses each database, including triggers and events, into `.sql.gz` files
-- Keeps the 7 newest daily backups of each database
+- Keeps the newest backup of each database, or more daily backups if you change `BACKUPS_TO_KEEP`
 - Warns and exits with status 1 when triggers, events or stored routines cannot be backed up
 - Revokes backup privileges after backup (that's why the best idea is to create a dedicated backup user for example mXXXX_backups)
 
@@ -46,7 +46,7 @@ Script that automates the backup of MySQL databases on devil servers ([MyDevil.n
 
 Backups will be saved in `~/backups-mysql/` as compressed files with the date in the name, for example `mXXXX_database.2027-01-31.sql.gz`. Running the script again on the same day replaces the backup from that day.
 
-The 7 newest backups of each database are kept. To change this, edit `BACKUPS_TO_KEEP` in `backup.sh` (at least 1). Old backups are deleted only after a new one succeeds, and backups of databases that no longer exist are never deleted.
+Only the newest backup of each database is kept by default. To keep more daily backups, for example 7, edit `BACKUPS_TO_KEEP` in `backup.sh` (at least 1). Old backups are deleted only after a new one succeeds, and backups of databases that no longer exist are never deleted.
 
 ## Example .my.cnf
 ```

@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Set the backup directory (can be changed as needed)
 BACKUP_DIR="$HOME/backups-mysql"
 # Number of daily backups to keep for each database (can be changed as needed, at least 1)
-BACKUPS_TO_KEEP=7
+BACKUPS_TO_KEEP=1
 BACKUP_DATE=$(date +%Y-%m-%d)
 
 # Create backup directory if it doesn't exist
