@@ -16,6 +16,9 @@ export PATH="$PATH:/usr/local/bin"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Set the backup directory (can be changed as needed)
 BACKUP_DIR="$HOME/backups-mysql"
+# Number of daily backups to keep for each database (can be changed as needed, at least 1)
+BACKUPS_TO_KEEP=7
+BACKUP_DATE=$(date +%Y-%m-%d)
 
 # Create backup directory if it doesn't exist
 if [ ! -d "$BACKUP_DIR" ]; then
@@ -43,6 +46,32 @@ revoke_privileges() {
         PRIV_JSON=$(echo "['--json', 'mysql', 'privileges', '$MYSQL_USER', '$DB', '-ALL']" | nc -U /var/run/devil2.sock)
         echo "Privilege response for $DB: $PRIV_JSON"
     done
+}
+
+# Delete the oldest backups of a database, and keep the newest ones
+# It counts files instead of checking their age, so the last good backups stay when new ones fail
+delete_old_backups() {
+    # Zero would delete also the backup that was just created
+    if ! [[ $BACKUPS_TO_KEEP =~ ^[1-9][0-9]*$ ]]; then
+        echo "    - Warning: BACKUPS_TO_KEEP must be a number greater than 0, old backups are NOT deleted."
+        FAILED=1
+        return
+    fi
+
+    # The names contain the date, so they are sorted from the oldest to the newest
+    local backups=("$BACKUP_DIR/$1".[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].sql.gz)
+    local excess=$((${#backups[@]} - BACKUPS_TO_KEEP))
+    local i
+
+    for ((i = 0; i < excess; i++)); do
+        echo "    - Deleting old backup: ${backups[i]}"
+        rm -f "${backups[i]}"
+    done
+
+    # Older versions of this script kept a single backup without a date
+    if [ $excess -ge 0 ]; then
+        rm -f "$BACKUP_DIR/$1.sql.gz"
+    fi
 }
 
 # Always revoke the privileges, even if the script fails or is interrupted
@@ -87,7 +116,9 @@ fi
 echo "Starting database backup..."
 FAILED=0
 for DB_NAME in $DATABASES; do
-    BACKUP_FILE="$BACKUP_DIR/$DB_NAME.sql.gz"
+    BACKUP_FILE="$BACKUP_DIR/$DB_NAME.$BACKUP_DATE.sql.gz"
+    # Without the date, so that a file left by an interrupted run is overwritten by the next one
+    TEMP_FILE="$BACKUP_DIR/$DB_NAME.sql.gz.tmp"
     echo "  > Backing up and compressing database: $DB_NAME"
     DUMP_OPTIONS=(--no-tablespaces --triggers)
 
@@ -123,12 +154,13 @@ for DB_NAME in $DATABASES; do
 
     # Use mysqldump to export, then gzip to compress
     # Write to a temporary file, so a failed dump does not overwrite the previous backup
-    if mysqldump --defaults-file="$SCRIPT_DIR/.my.cnf" --databases "$DB_NAME" "${DUMP_OPTIONS[@]}" | gzip >"$BACKUP_FILE.tmp" &&
-        mv -f "$BACKUP_FILE.tmp" "$BACKUP_FILE"; then
+    if mysqldump --defaults-file="$SCRIPT_DIR/.my.cnf" --databases "$DB_NAME" "${DUMP_OPTIONS[@]}" | gzip >"$TEMP_FILE" &&
+        mv -f "$TEMP_FILE" "$BACKUP_FILE"; then
         echo "    - Success: Compressed backup for $DB_NAME saved to $BACKUP_FILE"
+        delete_old_backups "$DB_NAME"
     else
         echo "    - Failed: Could not back up database $DB_NAME."
-        rm -f "$BACKUP_FILE.tmp"
+        rm -f "$TEMP_FILE"
         FAILED=1
     fi
 done
