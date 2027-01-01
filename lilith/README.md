@@ -7,6 +7,7 @@ Lilith is a self-contained package manager for regular users without root privil
 - Downloads and extracts FreeBSD packages
 - Handles dependencies
 - Keeps track of installed packages
+- Shows available updates (`lilith outdated`) and updates everything at once (`lilith update --all`)
 - Colored output for info, success, warnings, and errors
 
 ## Installation
@@ -21,8 +22,8 @@ Lilith is a self-contained package manager for regular users without root privil
     export PATH="$HOME/.lilith/bin:$HOME/.lilith/sbin:$PATH"
     export LD_LIBRARY_PATH="$HOME/.lilith/lib:$LD_LIBRARY_PATH"
     export MANPATH="$HOME/.lilith/share/man:$MANPATH"
-    export C_INCLUDE_PATH="$HOME/.lilith/include:$C_INCLUDE_PATH"
-    export CPLUS_INCLUDE_PATH="$HOME/.lilith/include:$CPLUS_INCLUDE_PATH"
+    export C_INCLUDE_PATH="$HOME/.lilith/include${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+    export CPLUS_INCLUDE_PATH="$HOME/.lilith/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
     export PKG_CONFIG_PATH="$HOME/.lilith/lib/pkgconfig:$HOME/.lilith/libdata/pkgconfig:$PKG_CONFIG_PATH"
     EOF
     source ~/.bash_profile
@@ -50,6 +51,8 @@ COMMANDS:
     install-local [options] <file> Install a package from a local .pkg file
                                   Options: --force (force reinstall if already installed)
     update <package>              Update a package to the latest version
+                                  Options: -a/--all (update all packages, without a name)
+    outdated                      List installed packages that can be updated
     remove [options] <package>    Remove a package from the system
                                   Options: --force (remove even if required by others)
                                            --no-auto-remove (keep orphaned dependencies)
@@ -65,7 +68,12 @@ COMMANDS:
 ## How It Works
 - Packages are downloaded from the FreeBSD repository based on your system's ABI
 - Extracted files are placed in `~/.lilith` directories (bin, lib, etc.)
+- `/usr/local` paths are changed to `~/.lilith` in script interpreters (`#!` lines) and pkg-config (`.pc`) files
+- `lilith install` refreshes package metadata older than a day, and retries a failed download once
 - Metadata and manifests are stored for tracking and removal
+
+## Limitations
+- FreeBSD packages are built for `/usr/local`. Paths compiled into binaries or written elsewhere in scripts and configuration files are not changed, so some programs may look for their data or configuration in `/usr/local` and need an option or environment variable to use `~/.lilith` instead.
 
 ## Troubleshooting
 - If you see errors about missing tools, install them using your system's package manager

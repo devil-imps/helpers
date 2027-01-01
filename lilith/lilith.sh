@@ -13,12 +13,20 @@ CACHE_DIR="$LILITH_DIR/cache"
 TEMP_DIR="$LILITH_DIR/tmp"
 PACKAGESITE_FILE="$CACHE_DIR/packagesite.yaml"
 PACKAGESITE_TZST="$CACHE_DIR/packagesite.tzst"
+PACKAGE_INDEX_FILE="$CACHE_DIR/packages.tsv"
 
 # Global variables
 REPO_URL=""
 ABI=""
 ABI_PRINTED=0
 METADATA_UPDATED=0
+METADATA_CHECKED=0
+METADATA_MAX_AGE=1440 # Minutes after which install refreshes the metadata
+REPLACED_DEPS=""      # Dependencies of the old versions replaced by an update
+UPDATE_ALL=0          # Set when all installed packages are being updated
+DEPLOY_FAILED=0       # Set when copying package files failed
+UPDATE_SCOPE=""       # Installed packages that can be updated together with the requested one
+OUTDATED_DEPS=" "     # Old dependencies that the user was already warned about
 
 # Color codes for output
 RED='\033[0;31m'
@@ -72,6 +80,56 @@ check_dependencies() {
 }
 
 #
+# Print a colon-separated path list without the ~/.lilith directories
+#
+strip_lilith_paths() {
+    local entry result=""
+    local IFS=:
+
+    for entry in $1; do
+        case "$entry" in
+        "$LILITH_DIR" | "$LILITH_DIR"/*) ;;
+        *) result="${result:+$result:}$entry" ;;
+        esac
+    done
+
+    echo "$result"
+}
+
+#
+# Run with system tools and libraries, so that installing or removing packages
+# cannot break the tools Lilith itself needs (jq, zstd, ...)
+#
+use_system_tools() {
+    local system_path
+    system_path=$(strip_lilith_paths "$PATH")
+
+    # Keep the current environment if some tool is available only in ~/.lilith
+    if ! PATH="$system_path" check_dependencies 2>/dev/null; then
+        # Look up commands again if a remembered one was removed
+        shopt -s checkhash
+        return 0
+    fi
+
+    export PATH="$system_path"
+    if [ -n "$LD_LIBRARY_PATH" ]; then
+        LD_LIBRARY_PATH=$(strip_lilith_paths "$LD_LIBRARY_PATH")
+        export LD_LIBRARY_PATH
+    fi
+    if [ -n "$PKG_CONFIG_PATH" ]; then
+        PKG_CONFIG_PATH=$(strip_lilith_paths "$PKG_CONFIG_PATH")
+        export PKG_CONFIG_PATH
+    fi
+}
+
+#
+# Remove temporary files of this process
+#
+cleanup_temp_files() {
+    rm -rf "${TEMP_DIR:?}/extract_$$" "${TEMP_DIR:?}/extract_$$.pkg" "${TEMP_DIR:?}/extract_$$.rewrite"
+}
+
+#
 # Initialize the Lilith directory structure
 #
 init_lilith_dir() {
@@ -118,7 +176,8 @@ get_abi_and_repo_url() {
         return 1
     }
 
-    arch=$(uname -m) || {
+    # The repository ABI uses the processor type (aarch64), not the machine name (arm64)
+    arch=$(uname -p) || {
         print_error "Failed to get architecture"
         return 1
     }
@@ -134,6 +193,38 @@ get_abi_and_repo_url() {
     fi
 
     return 0
+}
+
+#
+# Build a small index of the metadata, because reading the full file for every lookup is slow
+# Columns: name, version, path, dependencies, provided libraries (lists are space-separated)
+#
+build_package_index() {
+    local metadata_file="$1"
+    local temp_index="${PACKAGE_INDEX_FILE}.tmp"
+
+    # Library names with a suffix are 32-bit or Linux libraries (e.g. libgcc_s.so.1:32 in gcc14),
+    # which native packages do not use
+    if ! jq -r '[.name, .version, .path, (.deps // {} | keys | join(" ")),
+        (.shlibs_provided // [] | map(select(contains(":") | not)) | join(" "))] | @tsv' "$metadata_file" >"$temp_index" ||
+        [ ! -s "$temp_index" ]; then
+        print_error "Failed to index package metadata"
+        rm -f "$temp_index"
+        return 1
+    fi
+
+    mv -f "$temp_index" "$PACKAGE_INDEX_FILE"
+}
+
+#
+# Build the index if it is missing or older than the metadata
+# (e.g. the metadata was saved by a version of Lilith without the index)
+#
+ensure_package_index() {
+    if [ ! -s "$PACKAGE_INDEX_FILE" ] || [ "$PACKAGESITE_FILE" -nt "$PACKAGE_INDEX_FILE" ]; then
+        print_info "Indexing package metadata..."
+        build_package_index "$PACKAGESITE_FILE"
+    fi
 }
 
 #
@@ -169,10 +260,12 @@ update_packagesite() {
     fi
 
     local temp_tar="$CACHE_DIR/packagesite.tar"
+    # Extract to a temporary file, so a failure does not damage the current metadata
+    local temp_yaml="${PACKAGESITE_FILE}.tmp"
 
     if file "$packagesite_file" 2>/dev/null | grep -q "Zstandard"; then
         if command -v "zstd" >/dev/null 2>&1; then
-            if ! zstd -d "$packagesite_file" -o "$temp_tar" 2>/dev/null; then
+            if ! zstd -d -f "$packagesite_file" -o "$temp_tar" 2>/dev/null; then
                 print_error "Failed to decompress packagesite metadata with zstd"
                 return 1
             fi
@@ -182,25 +275,37 @@ update_packagesite() {
         fi
 
         # Extract tar archive
-        if ! tar -xf "$temp_tar" -C "$CACHE_DIR" 2>/dev/null; then
+        if ! tar -xOf "$temp_tar" packagesite.yaml >"$temp_yaml" 2>/dev/null; then
             print_error "Failed to extract tar archive"
-            rm -f "$temp_tar"
+            rm -f "$temp_tar" "$temp_yaml"
             return 1
         fi
 
         # Clean up temporary tar file
         rm -f "$temp_tar"
     else
-        if ! tar -xf "$packagesite_file" -C "$CACHE_DIR" 2>/dev/null; then
+        if ! tar -xOf "$packagesite_file" packagesite.yaml >"$temp_yaml" 2>/dev/null; then
             print_error "Failed to extract packagesite metadata"
+            rm -f "$temp_yaml"
             return 1
         fi
     fi
 
-    if [ ! -f "$PACKAGESITE_FILE" ]; then
+    if [ ! -s "$temp_yaml" ]; then
         print_error "packagesite.yaml not found after extraction"
+        rm -f "$temp_yaml"
         return 1
     fi
+
+    # Index the new metadata first, so the current one is kept if the new one is damaged
+    if ! build_package_index "$temp_yaml" || ! mv -f "$temp_yaml" "$PACKAGESITE_FILE"; then
+        print_error "Failed to save package metadata"
+        # The index may already describe the new metadata, so let the next run rebuild it
+        rm -f "$temp_yaml" "$PACKAGE_INDEX_FILE"
+        return 1
+    fi
+    # Mark the index as newer than the metadata
+    touch "$PACKAGE_INDEX_FILE"
 
     # Only print success message once per session
     if [ $METADATA_UPDATED -eq 0 ]; then
@@ -212,83 +317,171 @@ update_packagesite() {
 }
 
 #
-# Parse JSON data from packagesite.yaml
-# This function extracts package information from the JSON file
+# Download the metadata if it is missing or old (checked once per run)
+# The repository deletes replaced packages, so old metadata points to missing files
+#
+refresh_old_packagesite() {
+    if [ $METADATA_CHECKED -eq 1 ]; then
+        return 0
+    fi
+
+    if [ ! -s "$PACKAGESITE_FILE" ]; then
+        print_info "Package metadata not found, downloading..."
+        update_packagesite || return 1
+    elif [ -n "$(find "$PACKAGESITE_FILE" -mmin "+$METADATA_MAX_AGE" 2>/dev/null)" ]; then
+        print_info "Package metadata is more than a day old, refreshing..."
+        if ! update_packagesite; then
+            print_warning "Could not refresh package metadata, using the old one"
+        fi
+    fi
+
+    ensure_package_index || return 1
+
+    METADATA_CHECKED=1
+    return 0
+}
+
+#
+# Print a column of a package from the index (see build_package_index)
+# Names in the metadata never include a version, so only an exact match is valid
+#
+get_index_column() {
+    local package_name="$1"
+    local column="$2"
+
+    if [ ! -f "$PACKAGE_INDEX_FILE" ]; then
+        print_error "Package metadata not found. Run 'lilith update-metadata' first."
+        return 1
+    fi
+
+    awk -F'\t' -v pkg="$package_name" -v column="$column" \
+        '($1 "") == pkg { print $column; exit }' "$PACKAGE_INDEX_FILE"
+}
+
+#
+# Get information about a package from the repository metadata
 #
 parse_package_info() {
     local package_name="$1"
     local field="$2"
 
-    if [ ! -f "$PACKAGESITE_FILE" ]; then
-        print_error "Package metadata not found. Run 'lilith update-metadata' first."
-        return 1
-    fi
-
-    # Find the package and extract the requested field from JSON using jq
-    # First try exact match, then try prefix match for packages with versions
-    local result
-    result=$(jq -r --arg pkg "$package_name" --arg field "$field" \
-        'select(.name == $pkg) | .[$field] // empty' "$PACKAGESITE_FILE")
-
-    if [ -z "$result" ]; then
-        # Try prefix match (package name followed by dash and version)
-        result=$(jq -r --arg pkg "$package_name" --arg field "$field" \
-            'select(.name | startswith($pkg + "-")) | .[$field] // empty' "$PACKAGESITE_FILE")
-    fi
-
-    echo "$result"
+    case "$field" in
+    version) get_index_column "$package_name" 2 ;;
+    path) get_index_column "$package_name" 3 ;;
+    deps) get_index_column "$package_name" 4 ;;
+    shlibs_provided) get_index_column "$package_name" 5 ;;
+    *) return 1 ;;
+    esac
 }
 
 #
-# Get package dependencies
-#
-get_package_deps() {
-    local package_name="$1"
-
-    if [ ! -f "$PACKAGESITE_FILE" ]; then
-        print_error "Package metadata not found. Run 'lilith update-metadata' first."
-        return 1
-    fi
-
-    # Extract dependencies from JSON using jq - deps is an object with package names as keys
-    # First try exact match, then try prefix match for packages with versions
-    local result
-    result=$(jq -r --arg pkg "$package_name" \
-        'select(.name == $pkg) | .deps // {} | keys[]' "$PACKAGESITE_FILE" 2>/dev/null)
-
-    if [ -z "$result" ]; then
-        # Try prefix match (package name followed by dash and version)
-        result=$(jq -r --arg pkg "$package_name" \
-            'select(.name | startswith($pkg + "-")) | .deps // {} | keys[]' "$PACKAGESITE_FILE" 2>/dev/null)
-    fi
-
-    echo "$result"
-}
-
-#
-# Find package full name with version
+# Find package name in the repository metadata
 #
 find_package_fullname() {
-    local package_name="$1"
+    get_index_column "$1" 1
+}
 
-    if [ ! -f "$PACKAGESITE_FILE" ]; then
-        print_error "Package metadata not found. Run 'lilith update-metadata' first."
-        return 1
-    fi
+#
+# Compare versions with the rules of FreeBSD pkg (see pkg_version.c in its source):
+# version[_revision][,epoch], where epoch is the most important
+#
+# shellcheck disable=SC2016 # This is awk code
+VERSION_COMPARE_AWK='
+    # Read the next component (number, letter, patch level) of s into comp, return the rest of s
+    function next_component(s, comp,    word, special, has_number) {
+        comp["n"] = -1; comp["a"] = 0; comp["pl"] = 0
+        if (match(s, /^[0-9]+/)) {
+            comp["n"] = substr(s, 1, RLENGTH) + 0
+            s = substr(s, RLENGTH + 1)
+            has_number = 1
+        }
+        if (match(s, /^[A-Za-z]+/)) {
+            word = tolower(substr(s, 1, RLENGTH))
+            special = word ~ /^(pl|snap|alpha|beta|pre|rc)$/
+            # After a number these words start a new component (10alpha = 10.alpha)
+            if (special && has_number) return s
+            comp["a"] = word == "pl" ? 0 : index("abcdefghijklmnopqrstuvwxyz", substr(word, 1, 1)) + 1
+            s = substr(s, RLENGTH + 1)
+            comp["pl"] = -1
+            if (match(s, /^[0-9]+/)) {
+                comp["pl"] = substr(s, 1, RLENGTH) + 0
+                s = substr(s, RLENGTH + 1)
+            }
+        }
+        sub(/^[^0-9A-Za-z+]+/, "", s)
+        return s
+    }
+    # Split v into parts: version, revision and epoch
+    function split_version(v, parts,    tail) {
+        parts["revision"] = 0; parts["epoch"] = 0
+        tail = v
+        if (match(v, /_[^_]*$/)) {
+            tail = substr(v, RSTART + 1)
+            v = substr(v, 1, RSTART - 1)
+            parts["revision"] = tail + 0
+        } else {
+            sub(/,[^,]*$/, "", v)
+        }
+        if (match(tail, /,[^,]*$/)) parts["epoch"] = substr(tail, RSTART + 1) + 0
+        parts["version"] = v
+    }
+    # Return -1, 0 or 1 if v1 is older than, equal to or newer than v2
+    function compare_versions(v1, v2,    p1, p2, c1, c2, end1, end2) {
+        split_version(v1, p1); split_version(v2, p2)
+        if (p1["epoch"] != p2["epoch"]) return p1["epoch"] < p2["epoch"] ? -1 : 1
+        v1 = p1["version"]; v2 = p2["version"]
+        while (v1 != "" || v2 != "") {
+            c1["n"] = c1["a"] = c1["pl"] = c2["n"] = c2["a"] = c2["pl"] = 0
+            end1 = v1 == "" || v1 ~ /^\+/
+            end2 = v2 == "" || v2 ~ /^\+/
+            if (!end1) v1 = next_component(v1, c1)
+            if (!end2) v2 = next_component(v2, c2)
+            if (end1 && end2) { v1 = substr(v1, 2); v2 = substr(v2, 2) }
+            if (c1["n"] != c2["n"]) return c1["n"] < c2["n"] ? -1 : 1
+            if (c1["a"] != c2["a"]) return c1["a"] < c2["a"] ? -1 : 1
+            if (c1["pl"] != c2["pl"]) return c1["pl"] < c2["pl"] ? -1 : 1
+        }
+        if (p1["revision"] != p2["revision"]) return p1["revision"] < p2["revision"] ? -1 : 1
+        return 0
+    }
+'
 
-    # Extract the full package name (name + version) from JSON using jq
-    # First try exact match, then try prefix match for packages with versions
-    local result
-    result=$(jq -r --arg pkg "$package_name" \
-        'select(.name == $pkg) | .name // empty' "$PACKAGESITE_FILE")
+#
+# Compare installed packages with the repository
+# Prints lines with: status, name, installed version, repository version (tab-separated)
+# Status is "outdated", "newer" (than the repository) or "missing" (from the repository)
+#
+list_version_changes() {
+    awk -F'\t' "$VERSION_COMPARE_AWK"'
+        FILENAME == ARGV[1] {
+            split($0, fields, ":")
+            names[++count] = fields[1]
+            installed[fields[1]] = fields[2]
+            next
+        }
+        $1 in installed { available[$1] = $2 }
+        END {
+            for (i = 1; i <= count; i++) {
+                name = names[i]
+                if (!(name in available)) {
+                    status = "missing"
+                } else {
+                    result = compare_versions(installed[name], available[name])
+                    if (result == 0) continue
+                    status = result < 0 ? "outdated" : "newer"
+                }
+                printf "%s\t%s\t%s\t%s\n", status, name, installed[name], available[name]
+            }
+        }' "$INSTALLED_PACKAGES_FILE" "$PACKAGE_INDEX_FILE"
+}
 
-    if [ -z "$result" ]; then
-        # Try prefix match (package name followed by dash and version)
-        result=$(jq -r --arg pkg "$package_name" \
-            'select(.name | startswith($pkg + "-")) | .name // empty' "$PACKAGESITE_FILE")
-    fi
-
-    echo "$result"
+#
+# Check if the repository has a newer version of an installed package
+#
+is_package_outdated() {
+    awk "$VERSION_COMPARE_AWK"'
+        BEGIN { exit !(compare_versions(ARGV[1], ARGV[2]) < 0) }' \
+        "$(get_installed_version "$1")" "$(parse_package_info "$1" "version")"
 }
 
 #
@@ -301,7 +494,33 @@ is_package_installed() {
         return 1
     fi
 
-    grep -q "^${package_name}:" "$INSTALLED_PACKAGES_FILE"
+    # Compare literally, package names can contain regex characters
+    awk -F: -v pkg="$package_name" '($1 "") == pkg { found = 1; exit } END { exit !found }' "$INSTALLED_PACKAGES_FILE"
+}
+
+#
+# Get the installed version of a package
+#
+get_installed_version() {
+    local package_name="$1"
+
+    awk -F: -v pkg="$package_name" '($1 "") == pkg { print $2; exit }' "$INSTALLED_PACKAGES_FILE"
+}
+
+#
+# Check if a shared library with this exact version is available in the system
+#
+is_library_in_system() {
+    local library="$1"
+
+    if [ -e "/lib/$library" ] || [ -e "/usr/lib/$library" ] || [ -e "/usr/local/lib/$library" ]; then
+        return 0
+    fi
+
+    # Libraries in other directories known to the system linker (e.g. perl5, gcc)
+    /sbin/ldconfig -r 2>/dev/null | awk -v lib="/$library" '
+        substr($0, length($0) - length(lib) + 1) == lib { found = 1 }
+        END { exit !found }'
 }
 
 #
@@ -309,6 +528,15 @@ is_package_installed() {
 #
 is_package_in_system() {
     local package_name="$1"
+    local library
+
+    # The system may have the same tool or library, but without the library version
+    # that packages are linked with (e.g. libedit.so.8 instead of libedit.so.0)
+    for library in $(parse_package_info "$package_name" "shlibs_provided"); do
+        if ! is_library_in_system "$library"; then
+            return 1
+        fi
+    done
 
     # Check if executable exists in PATH
     if command -v "$package_name" >/dev/null 2>&1; then
@@ -357,7 +585,7 @@ add_to_installed() {
         origin=$(jq -r '.origin // "N/A"' "$manifest_file" 2>/dev/null)
     fi
 
-    if ! grep -q "^${package_name}:" "$INSTALLED_PACKAGES_FILE" 2>/dev/null; then
+    if ! is_package_installed "$package_name"; then
         echo "${package_name}:${version}:${comment}:${origin}" >>"$INSTALLED_PACKAGES_FILE"
     fi
 }
@@ -370,7 +598,12 @@ remove_from_installed() {
     local temp_file="${INSTALLED_PACKAGES_FILE}.tmp"
 
     if [ -f "$INSTALLED_PACKAGES_FILE" ]; then
-        grep -v "^${package_name}:" "$INSTALLED_PACKAGES_FILE" >"$temp_file" || true
+        # Keep the current list if the new one could not be written completely
+        if ! awk -F: -v pkg="$package_name" '($1 "") != pkg' "$INSTALLED_PACKAGES_FILE" >"$temp_file"; then
+            print_error "Failed to update installed packages list"
+            rm -f "$temp_file"
+            return 1
+        fi
         mv "$temp_file" "$INSTALLED_PACKAGES_FILE"
     fi
 }
@@ -434,7 +667,113 @@ create_library_symlinks() {
 }
 
 #
-# Download and extract a package
+# Replace the content of a file, keeping its permissions
+#
+replace_file_content() {
+    local file="$1"
+    local new_content="$2"
+    local result=0
+
+    if [ -w "$file" ]; then
+        cat "$new_content" >"$file" || result=1
+    else
+        # Packages often contain read-only scripts
+        chmod u+w "$file" && cat "$new_content" >"$file" || result=1
+        chmod u-w "$file"
+    fi
+
+    return $result
+}
+
+#
+# Change /usr/local paths to ~/.lilith in script interpreters and pkg-config files
+#
+rewrite_package_paths() {
+    local package_root="$1"
+    local temp_file="$TEMP_DIR/extract_$$.rewrite"
+    local file line interpreter escaped_dir
+
+    # Script interpreters, e.g. "#! /usr/local/bin/perl"
+    while IFS= read -r file; do
+        # The pattern can also match a later line, so check the first one
+        IFS= read -r line <"$file"
+        [[ $line =~ ^#![[:blank:]]*/usr/local/([^[:blank:]]+) ]] || continue
+        interpreter="${BASH_REMATCH[1]}"
+
+        # Keep the system interpreter if Lilith does not provide its own
+        if [ -e "/usr/local/$interpreter" ] &&
+            [ ! -e "$LILITH_DIR/$interpreter" ] && [ ! -L "$LILITH_DIR/$interpreter" ] &&
+            [ ! -e "$package_root/$interpreter" ] && [ ! -L "$package_root/$interpreter" ]; then
+            continue
+        fi
+
+        {
+            printf '#!%s/%s\n' "$LILITH_DIR" "${line#*/usr/local/}" &&
+                tail -n +2 "$file"
+        } >"$temp_file" && replace_file_content "$file" "$temp_file" || return 1
+    done < <(find "$package_root" -type f -exec grep -lE '^#![[:blank:]]*/usr/local/' {} + 2>/dev/null)
+
+    # pkg-config files, e.g. "prefix=/usr/local"
+    escaped_dir=$(printf '%s\n' "$LILITH_DIR" | sed 's/[&|\\]/\\&/g')
+    while IFS= read -r file; do
+        # Work on bytes, because sed fails on files that are not valid in the current locale
+        LC_ALL=C sed -e "s|/usr/local\([^A-Za-z0-9._-]\)|$escaped_dir\1|g" -e "s|/usr/local\$|$escaped_dir|" "$file" >"$temp_file" &&
+            replace_file_content "$file" "$temp_file" || return 1
+    done < <(find "$package_root" -type f -name '*.pc' 2>/dev/null)
+
+    rm -f "$temp_file"
+    return 0
+}
+
+#
+# Save the manifest and copy the files of an extracted package to ~/.lilith
+#
+deploy_extracted_package() {
+    local temp_extract="$1"
+    local package_name="$2"
+    local manifest_file="$MANIFESTS_DIR/${package_name}.manifest"
+    local failed=0
+
+    # Save the manifest file for future removal
+    if [ -f "$temp_extract/+MANIFEST" ]; then
+        cp "$temp_extract/+MANIFEST" "$manifest_file" || failed=1
+    fi
+
+    if [ $failed -eq 0 ] && [ -d "$temp_extract/usr/local" ]; then
+        # Some files may be unreadable even for the owner (e.g. mode 4111), and cannot be copied then
+        chmod -R u+rX "$temp_extract/usr/local"
+        rewrite_package_paths "$temp_extract/usr/local" || failed=1
+    fi
+
+    # Move files from usr/local/* to ~/.lilith/*
+    if [ $failed -eq 0 ] && [ -d "$temp_extract/usr/local" ]; then
+        # Copy files, preserving directory structure
+        (cd "$temp_extract/usr/local" && tar -cf - .) | (cd "$LILITH_DIR" && tar -xf -)
+        if [ "${PIPESTATUS[*]}" = "0 0" ]; then
+            # Create symlinks for shared libraries in subdirectories
+            create_library_symlinks
+        else
+            failed=1
+        fi
+    fi
+
+    if [ $failed -ne 0 ]; then
+        DEPLOY_FAILED=1
+        print_error "Failed to copy files for: $package_name (check free space and quota)"
+        # Do not leave a partially copied package behind
+        if [ -f "$manifest_file" ]; then
+            remove_package_files "$package_name"
+            rm -f "$manifest_file"
+        fi
+        return 1
+    fi
+
+    return 0
+}
+
+#
+# Download and extract a package, replacing the installed version if there is one
+# Returns 2 if the download failed, so that the caller can retry it
 #
 install_package_file() {
     local package_name="$1"
@@ -458,19 +797,21 @@ install_package_file() {
     local encoded_path
     encoded_path=$(echo "$package_path" | sed 's/~/%7E/g')
     local package_url="${repo_base_url}/${encoded_path}"
-    local temp_package="$TEMP_DIR/${package_filename}"
+    local temp_package="$TEMP_DIR/extract_$$.pkg"
 
     print_info "Downloading: $package_name ($package_filename)"
 
     if ! fetch -o "$temp_package" "$package_url" 2>/dev/null; then
-        print_error "Failed to download: $package_filename from $package_url"
-        return 1
+        print_warning "Failed to download: $package_filename from $package_url"
+        return 2
     fi
 
     print_info "Extracting: $package_name"
 
     # Create a temporary extraction directory
     local temp_extract="$TEMP_DIR/extract_$$"
+    # Never mix in files left by an interrupted run that had the same process ID
+    rm -rf "$temp_extract"
     mkdir -p "$temp_extract"
 
     # Extract the package to temporary directory
@@ -481,25 +822,26 @@ install_package_file() {
         return 1
     fi
 
-    # Save the manifest file for future removal
-    if [ -f "$temp_extract/+MANIFEST" ]; then
-        cp "$temp_extract/+MANIFEST" "$MANIFESTS_DIR/${package_name}.manifest"
+    # When updating, remove the old version only now that the new one is ready
+    if is_package_installed "$package_name"; then
+        REPLACED_DEPS="$REPLACED_DEPS $(get_installed_deps "$package_name")"
+        if ! remove_package_files "$package_name"; then
+            print_warning "Failed to remove some existing files for: $package_name"
+        fi
+        remove_from_installed "$package_name"
+        # Do not remove dead symlinks yet, because other packages can have their own symlinks
+        # to files of this package, which work again once the new version is copied
+        rm -f "$MANIFESTS_DIR/${package_name}.manifest"
     fi
 
-    # Move files from usr/local/* to ~/.lilith/*
-    if [ -d "$temp_extract/usr/local" ]; then
-        # Copy files, preserving directory structure
-        (cd "$temp_extract/usr/local" && tar -cf - .) | (cd "$LILITH_DIR" && tar -xf -)
-
-        # Create symlinks for shared libraries in subdirectories
-        create_library_symlinks
-    fi
+    local result=0
+    deploy_extracted_package "$temp_extract" "$package_name" || result=1
 
     # Clean up
     rm -rf "$temp_extract"
 
     rm -f "$temp_package"
-    return 0
+    return $result
 }
 
 #
@@ -524,6 +866,8 @@ install_local_package_file() {
 
     # Create a temporary extraction directory
     local temp_extract="$TEMP_DIR/extract_$$"
+    # Never mix in files left by an interrupted run that had the same process ID
+    rm -rf "$temp_extract"
     mkdir -p "$temp_extract"
 
     # Extract the package to temporary directory
@@ -582,18 +926,9 @@ install_local_package_file() {
 
     print_info "Extracting: $package_name"
 
-    # Save the manifest file for future removal
-    if [ -f "$temp_extract/+MANIFEST" ]; then
-        cp "$temp_extract/+MANIFEST" "$MANIFESTS_DIR/${package_name}.manifest"
-    fi
-
-    # Move files from usr/local/* to ~/.lilith/*
-    if [ -d "$temp_extract/usr/local" ]; then
-        # Copy files, preserving directory structure
-        (cd "$temp_extract/usr/local" && tar -cf - .) | (cd "$LILITH_DIR" && tar -xf -)
-
-        # Create symlinks for shared libraries in subdirectories
-        create_library_symlinks
+    if ! deploy_extracted_package "$temp_extract" "$package_name"; then
+        rm -rf "$temp_extract"
+        return 1
     fi
 
     # Clean up
@@ -611,6 +946,7 @@ install_local_package_file() {
     fi
 
     add_to_installed "$package_fullname" "$package_name"
+    rm -f "$MANIFESTS_DIR/${package_name}.auto"
 
     print_success "Successfully installed from local file: $package_name"
     return 0
@@ -669,11 +1005,68 @@ cmd_install_local() {
 }
 
 #
+# Install missing dependencies of a package
+#
+install_dependencies() {
+    local package_name="$1"
+    local skip_system="$2"
+    local upgrade="$3"
+    local deps dep
+
+    deps=$(parse_package_info "$package_name" "deps")
+    if [ -z "$deps" ]; then
+        return 0
+    fi
+
+    print_info "Installing dependencies..."
+    for dep in $deps; do
+        # Check if already installed in lilith
+        if is_package_installed "$dep"; then
+            if ! is_package_outdated "$dep"; then
+                continue
+            fi
+            # When updating one package, only refresh dependencies that no other package uses
+            if [ "$upgrade" -eq 0 ] ||
+                { [ $UPDATE_ALL -eq 0 ] && is_package_required "$dep" "$INSTALL_STACK $UPDATE_SCOPE" >/dev/null; }; then
+                if [[ $OUTDATED_DEPS != *" $dep "* ]]; then
+                    print_warning "Keeping an old version of $dep, but $package_name may need the current one (if it does not work, run 'lilith update --all')"
+                    OUTDATED_DEPS="$OUTDATED_DEPS$dep "
+                fi
+                continue
+            fi
+        # Check if exists in system (unless --full-deps is specified)
+        elif [ "$skip_system" -eq 1 ] && is_package_in_system "$dep"; then
+            print_success "System package found for dependency: $dep (skipping)"
+            continue
+        fi
+
+        print_info "Installing dependency: $dep"
+        # Pass flags to recursive call
+        local install_args=(--as-dep)
+        if [ "$skip_system" -eq 0 ]; then
+            install_args+=(--full-deps)
+        fi
+        if [ "$upgrade" -eq 1 ]; then
+            install_args+=(--upgrade)
+        fi
+        # Dependencies always install their own dependencies
+        if ! INSTALL_STACK="$INSTALL_STACK" cmd_install "${install_args[@]}" "$dep"; then
+            print_error "Failed to install dependency: $dep"
+            return 1
+        fi
+    done
+
+    return 0
+}
+
+#
 # Install a package and its dependencies
 #
 cmd_install() {
     local skip_system=1 # Default to skipping system packages
     local no_deps=0
+    local as_dep=0  # Internal: package is installed as a dependency
+    local upgrade=0 # Internal: replace an already installed version
     local package_name=""
 
     # Initialize INSTALL_STACK if not set (for loop prevention)
@@ -689,6 +1082,12 @@ cmd_install() {
             ;;
         --no-deps)
             no_deps=1
+            ;;
+        --as-dep)
+            as_dep=1
+            ;;
+        --upgrade)
+            upgrade=1
             ;;
         -h | --help)
             print_info "Usage: lilith install [options] <package_name>"
@@ -736,12 +1135,8 @@ cmd_install() {
         return 1
     fi
 
-    # For install command, download metadata if missing
-    if [ ! -f "$PACKAGESITE_FILE" ]; then
-        print_info "Package metadata not found, downloading..."
-        if ! update_packagesite; then
-            return 1
-        fi
+    if ! refresh_old_packagesite; then
+        return 1
     fi
 
     local package_fullname
@@ -752,60 +1147,73 @@ cmd_install() {
         return 1
     fi
 
+    # Packages with this marker may be auto-removed once nothing depends on them
+    local auto_marker="$MANIFESTS_DIR/${package_name}.auto"
+    local was_installed=0
+
     if is_package_installed "$package_name"; then
-        print_warning "Package already installed: $package_name"
-        return 0
+        was_installed=1
+        if [ $upgrade -eq 0 ]; then
+            if [ $as_dep -eq 0 ]; then
+                # Explicitly requested now, so keep it when its dependents are removed
+                rm -f "$auto_marker"
+            fi
+            print_warning "Package already installed: $package_name"
+            return 0
+        fi
     fi
 
     print_info "Installing package: $package_name ($package_fullname)"
 
     # Get and install dependencies first (unless --no-deps is specified)
     if [ $no_deps -eq 0 ]; then
-        local deps
-        deps=$(get_package_deps "$package_name")
-
-        if [ -n "$deps" ]; then
-            print_info "Installing dependencies..."
-            for dep in $deps; do
-                # Extract just the package name without version for dependency checking
-                local dep_base_name
-                dep_base_name=$(echo "$dep" | sed 's/-[0-9].*//')
-
-                # Check if already installed in lilith
-                if is_package_installed "$dep_base_name"; then
-                    continue
-                fi
-
-                # Check if exists in system (if --skip-system is enabled)
-                if [ $skip_system -eq 1 ] && is_package_in_system "$dep_base_name"; then
-                    print_success "System package found for dependency: $dep_base_name (skipping)"
-                    continue
-                fi
-
-                print_info "Installing dependency: $dep"
-                # Pass flags to recursive call
-                local install_args=""
-                if [ $skip_system -eq 0 ]; then
-                    install_args="$install_args --full-deps"
-                fi
-                # Dependencies always install their own dependencies
-                INSTALL_STACK="$INSTALL_STACK" cmd_install "$install_args" "$dep"
-                if [ $? -ne 0 ]; then
-                    print_error "Failed to install dependency: $dep"
-                    return 1
-                fi
-            done
+        local metadata_before=$METADATA_UPDATED
+        install_dependencies "$package_name" $skip_system $upgrade || return 1
+        # A failed download of a dependency refreshes the metadata, and the version
+        # of this package that is there now may need other dependencies
+        if [ "$METADATA_UPDATED" -ne "$metadata_before" ]; then
+            install_dependencies "$package_name" $skip_system $upgrade || return 1
         fi
     else
         print_info "Skipping dependencies (--no-deps specified)"
     fi
 
     # Install the main package
-    if ! install_package_file "$package_name"; then
+    local install_status=0
+    install_package_file "$package_name" || install_status=$?
+
+    # The repository may have replaced the package, so retry once with current metadata
+    if [ $install_status -eq 2 ]; then
+        print_info "Retrying download: $package_name"
+        if [ $METADATA_UPDATED -eq 0 ]; then
+            update_packagesite || return 1
+            if [ -z "$(find_package_fullname "$package_name")" ]; then
+                print_error "Package is no longer available in the repository: $package_name"
+                return 1
+            fi
+            # The new version may need other dependencies
+            if [ $no_deps -eq 0 ]; then
+                install_dependencies "$package_name" $skip_system $upgrade || return 1
+            fi
+        fi
+        install_status=0
+        install_package_file "$package_name" || install_status=$?
+    fi
+
+    if [ $install_status -ne 0 ]; then
+        print_error "Failed to install: $package_name"
         return 1
     fi
 
     add_to_installed "$package_fullname" "$package_name"
+
+    if [ $was_installed -eq 0 ]; then
+        if [ $as_dep -eq 1 ]; then
+            touch "$auto_marker"
+        else
+            rm -f "$auto_marker"
+        fi
+    fi
 
     print_success "Successfully installed: $package_name"
 
@@ -813,14 +1221,222 @@ cmd_install() {
 }
 
 #
+# List installed packages that differ from the repository
+#
+cmd_outdated() {
+    if [ $# -gt 0 ]; then
+        print_info "Usage: lilith outdated"
+        print_info "List installed packages that have a newer version in the repository."
+        case "$1" in
+        -h | --help) return 0 ;;
+        *) return 1 ;;
+        esac
+    fi
+
+    if ! init_lilith_dir; then
+        return 1
+    fi
+
+    if [ ! -s "$INSTALLED_PACKAGES_FILE" ]; then
+        print_info "No packages installed"
+        return 0
+    fi
+
+    if ! get_abi_and_repo_url; then
+        return 1
+    fi
+
+    if ! update_packagesite; then
+        if [ ! -s "$PACKAGESITE_FILE" ]; then
+            return 1
+        fi
+        print_warning "Could not refresh package metadata, using the old one"
+        ensure_package_index || return 1
+    fi
+
+    local changes
+    if ! changes=$(list_version_changes); then
+        print_error "Failed to compare installed packages with the repository"
+        return 1
+    fi
+
+    print_info ""
+    if grep -q '^outdated' <<<"$changes"; then
+        awk -F'\t' '
+            BEGIN {
+                printf "%-30s %-20s %s\n", "Package", "Installed", "Available"
+                printf "%-30s %-20s %s\n", "-------", "---------", "---------"
+            }
+            $1 == "outdated" { printf "%-30s %-20s %s\n", $2, $3, $4 }' <<<"$changes"
+        print_info ""
+        print_info "Run 'lilith update <package>' or 'lilith update --all' to update"
+    else
+        print_success "No updates available"
+    fi
+    print_skipped_updates "$changes"
+
+    return 0
+}
+
+#
+# Show installed packages that cannot be updated (takes the output of list_version_changes)
+#
+print_skipped_updates() {
+    local status name installed available
+
+    while IFS=$'\t' read -r status name installed available; do
+        case "$status" in
+        newer) print_warning "Installed version is newer than in the repository: $name ($installed, repository has $available)" ;;
+        missing) print_warning "Not in the repository, cannot be updated: $name ($installed)" ;;
+        esac
+    done <<<"$1"
+}
+
+#
+# Update all installed packages
+#
+update_all_packages() {
+    local changes status name installed available dep
+    local updated=" " failed="" stopped=0
+
+    if ! changes=$(list_version_changes); then
+        print_error "Failed to compare installed packages with the repository"
+        return 1
+    fi
+
+    if ! grep -q '^outdated' <<<"$changes"; then
+        print_success "All packages are up to date"
+        print_skipped_updates "$changes"
+        return 0
+    fi
+
+    UPDATE_ALL=1
+    # Read the list from another descriptor, so that commands inside the loop cannot consume it
+    while IFS=$'\t' read -r status name installed available <&3; do
+        [ "$status" = "outdated" ] || continue
+
+        # It may be already updated as a dependency of another package
+        if is_package_outdated "$name"; then
+            print_info "Updating $name: $installed -> $available"
+            # An empty stack, because every package here is a separate installation
+            if ! INSTALL_STACK="" cmd_install --upgrade "$name"; then
+                failed="$failed $name"
+                # The old version is already removed at this point, so do not risk other packages
+                if [ $DEPLOY_FAILED -eq 1 ]; then
+                    stopped=1
+                    break
+                fi
+                continue
+            fi
+        fi
+        updated="$updated$name "
+    done 3<<<"$changes"
+
+    # Keep everything after a failed copy, the lost package may still need it
+    # (also symlinks of other packages to its files)
+    if [ $stopped -eq 0 ]; then
+        remove_orphaned_deps "$(tr ' ' '\n' <<<"$REPLACED_DEPS" | sort -u)" 1
+        remove_dead_symlinks
+    fi
+
+    # Packages left at an old version may not work with updated libraries
+    while IFS=$'\t' read -r status name installed available <&3; do
+        if [ -z "$status" ] || [[ $updated == *" $name "* ]] || ! is_package_installed "$name"; then
+            continue
+        fi
+        if [ "$status" != "outdated" ]; then
+            print_skipped_updates "$status"$'\t'"$name"$'\t'"$installed"$'\t'"$available"
+        fi
+        for dep in $(get_installed_deps "$name"); do
+            if [[ $updated == *" $dep "* ]]; then
+                print_warning "$name was not updated, but it uses the updated package $dep and may stop working"
+            fi
+        done
+    done 3<<<"$changes"
+
+    if [ $stopped -eq 1 ]; then
+        while IFS=$'\t' read -r status name installed available <&3; do
+            if [ "$status" = "outdated" ] && ! is_package_installed "$name"; then
+                print_error "Package was removed, but its new version could not be copied: $name (free some space and run 'lilith install $name')"
+            fi
+        done 3<<<"$changes"
+        print_error "Stopped updating to protect the remaining packages"
+        return 1
+    fi
+
+    if [ -n "$failed" ]; then
+        print_error "Failed to update:$failed"
+        return 1
+    fi
+
+    print_success "All packages updated"
+    return 0
+}
+
+#
 # Update a package
 #
 cmd_update() {
-    local package_name="$1"
+    local package_name=""
+    local all=0
 
-    if [ -z "$package_name" ]; then
+    # Parse arguments
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -a | --all)
+            all=1
+            ;;
+        -h | --help)
+            print_info "Usage: lilith update <package_name>"
+            print_info "       lilith update --all"
+            print_info "Options:"
+            print_info "  -a, --all    Update all installed packages"
+            print_info "  -h, --help   Show this help message"
+            return 0
+            ;;
+        -*)
+            print_error "Unknown option: $1"
+            return 1
+            ;;
+        *)
+            if [ -n "$package_name" ]; then
+                print_error "Only one package can be given (use --all to update all packages)"
+                return 1
+            fi
+            package_name="$1"
+            ;;
+        esac
+        shift
+    done
+
+    if [ $all -eq 1 ] && [ -n "$package_name" ]; then
+        print_error "Use either --all or a package name"
+        return 1
+    fi
+
+    if [ $all -eq 0 ] && [ -z "$package_name" ]; then
         print_error "Package name required"
         print_info "Usage: lilith update <package_name>"
+        print_info "       lilith update --all"
+        return 1
+    fi
+
+    if [ $all -eq 1 ]; then
+        if ! init_lilith_dir; then
+            return 1
+        fi
+        if [ ! -s "$INSTALLED_PACKAGES_FILE" ]; then
+            print_info "No packages installed"
+            return 0
+        fi
+        if ! get_abi_and_repo_url || ! update_packagesite; then
+            return 1
+        fi
+        update_all_packages
+        return $?
+    fi
+
+    if ! init_lilith_dir; then
         return 1
     fi
 
@@ -838,8 +1454,13 @@ cmd_update() {
     fi
 
     local current_version new_version
-    current_version=$(grep "^${package_name}:" "$INSTALLED_PACKAGES_FILE" | cut -d: -f2)
-    new_version=$(find_package_fullname "$package_name")
+    current_version=$(get_installed_version "$package_name")
+    new_version=$(parse_package_info "$package_name" "version")
+
+    if [ -z "$new_version" ]; then
+        print_error "Package is no longer available in the repository: $package_name"
+        return 1
+    fi
 
     if [ "$current_version" = "$new_version" ]; then
         print_info "Package is already up to date: $package_name"
@@ -848,15 +1469,25 @@ cmd_update() {
 
     print_info "Updating $package_name: $current_version -> $new_version"
 
-    # Remove old version and install new one
-    if ! cmd_remove "$package_name"; then
-        print_error "Failed to remove old version"
+    UPDATE_SCOPE=$(get_update_scope "$package_name")
+
+    # The old version is replaced only after the new one has been downloaded
+    if ! cmd_install --upgrade "$package_name"; then
+        print_error "Failed to install new version"
         return 1
     fi
 
-    if ! cmd_install "$package_name"; then
-        print_error "Failed to install new version"
-        return 1
+    # The new versions may not need some of the old dependencies anymore
+    remove_orphaned_deps "$REPLACED_DEPS" 1
+    remove_dead_symlinks
+
+    # Packages linked with an older version of a library may stop working
+    local dependent dependents=""
+    while dependent=$(is_package_required "$package_name" "$dependents"); do
+        dependents="${dependents:+$dependents }$dependent"
+    done
+    if [ -n "$dependents" ]; then
+        print_warning "These packages use $package_name and may also need 'lilith update': $dependents"
     fi
 
     print_success "Successfully updated: $package_name"
@@ -865,27 +1496,21 @@ cmd_update() {
 
 #
 # Check if a package is required by other installed packages
+# The optional second argument is a space-separated list of packages to ignore
 #
 is_package_required() {
     local package_name="$1"
+    local ignored=" ${2:-} "
+    local manifest
 
     # Check all manifest files for dependencies
     for manifest in "$MANIFESTS_DIR"/*.manifest; do
         if [ -f "$manifest" ]; then
             local manifest_pkg
             manifest_pkg=$(basename "$manifest" .manifest)
-            if [ "$manifest_pkg" != "$package_name" ]; then
+            if [ "$manifest_pkg" != "$package_name" ] && [[ $ignored != *" $manifest_pkg "* ]]; then
                 # Check if this package is in the dependencies
-                # Dependencies can have version numbers, so we need to check both exact match and base name match
                 if jq -e --arg dep "$package_name" '.deps | has($dep)' "$manifest" >/dev/null 2>&1; then
-                    echo "$manifest_pkg"
-                    return 0
-                fi
-
-                # Also check for dependencies that start with package_name followed by a dash (version)
-                local versioned_dep
-                versioned_dep=$(jq -r --arg dep "$package_name" '.deps | keys[] | select(startswith($dep + "-"))' "$manifest" 2>/dev/null)
-                if [ -n "$versioned_dep" ]; then
                     echo "$manifest_pkg"
                     return 0
                 fi
@@ -896,11 +1521,69 @@ is_package_required() {
 }
 
 #
+# Get dependencies of an installed package from its manifest (space-separated)
+#
+get_installed_deps() {
+    local manifest_file="$MANIFESTS_DIR/$1.manifest"
+
+    if [ -f "$manifest_file" ]; then
+        jq -r '.deps // {} | keys[]' "$manifest_file" 2>/dev/null | tr '\n' ' '
+    fi
+}
+
+#
+# Print a package and its installed dependencies (also indirect) that are used only by
+# each other, so they can be updated together without affecting other packages
+#
+get_update_scope() {
+    jq -nr --arg pkg "$1" '
+        def grow($deps):
+            . as $scope |
+            ([$deps[$scope[]] // [] | .[]] | unique | map(select($deps[.])) - $scope |
+                map(. as $dep | select(all($deps | to_entries[];
+                    (.key as $user | $scope | index($user)) or (.value | index($dep) | not))))) as $new |
+            if $new == [] then $scope else $scope + $new | grow($deps) end;
+        ([inputs | {key: .name, value: (.deps // {} | keys)}] | from_entries) as $deps |
+        [$pkg] | grow($deps) | join(" ")' "$MANIFESTS_DIR"/*.manifest 2>/dev/null || echo "$1"
+}
+
+#
+# Remove the given dependencies (space-separated) that no installed package requires
+#
+remove_orphaned_deps() {
+    local deps_to_check="$1"
+    local auto_remove="$2"
+    local dep
+
+    for dep in $deps_to_check; do
+        if is_package_installed "$dep" && ! is_package_required "$dep" >/dev/null 2>&1; then
+            # Package is not required by others, safe to remove unless installed explicitly
+            if [ "$auto_remove" -eq 1 ] && [ -f "$MANIFESTS_DIR/${dep}.auto" ]; then
+                print_info "Auto-removing orphaned dependency: $dep"
+                # Pass --no-cleanup to prevent recursive symlink cleanup
+                cmd_remove --no-cleanup "$dep"
+            else
+                print_info "Dependency no longer required: $dep (use 'lilith remove $dep' to remove)"
+            fi
+        fi
+    done
+}
+
+#
+# List files of all installed packages except the given one
+#
+list_files_of_other_packages() {
+    find "$MANIFESTS_DIR" -type f -name '*.manifest' ! -name "$1.manifest" \
+        -exec jq -r '.files | if type == "array" then .[].key else objects | keys[] end' {} + 2>/dev/null
+}
+
+#
 # Remove package files using manifest
 #
 remove_package_files() {
     local package_name="$1"
     local manifest_file="$MANIFESTS_DIR/${package_name}.manifest"
+    local file_path
 
     if [ ! -f "$manifest_file" ]; then
         print_warning "No manifest found for $package_name, cannot remove files"
@@ -909,22 +1592,34 @@ remove_package_files() {
 
     print_info "Removing files for package: $package_name"
 
-    # Get list of files from manifest and remove them
-    jq -r '.files | keys[]' "$manifest_file" 2>/dev/null | while read -r file_path; do
-        # Convert /usr/local path to ~/.lilith path
-        local lilith_path
-        lilith_path=$(echo "$file_path" | sed 's|^/usr/local|'"$LILITH_DIR"'|')
+    # Remove files and directories from the manifest (deepest paths first), except files
+    # that another package has taken over (e.g. libraries moved to a new package)
+    while read -r file_path; do
+        # Only files from /usr/local are installed, never touch anything outside of ~/.lilith
+        case "$file_path" in
+        */../* | */..) continue ;;
+        /usr/local/*) ;;
+        *) continue ;;
+        esac
 
-        if [ -f "$lilith_path" ]; then
+        # Convert /usr/local path to ~/.lilith path
+        local lilith_path="$LILITH_DIR${file_path#/usr/local}"
+
+        # Check for symlinks separately, their target may already be removed
+        if [ -L "$lilith_path" ] || [ -f "$lilith_path" ]; then
             rm -f "$lilith_path" 2>/dev/null
         elif [ -d "$lilith_path" ]; then
             # Only remove directory if it's empty
             rmdir "$lilith_path" 2>/dev/null || true
         fi
-    done
 
-    # Remove empty directories (bottom-up)
-    find "$LILITH_DIR" -type d -empty -delete 2>/dev/null || true
+        # Remove parent directories that became empty
+        local parent="${lilith_path%/*}"
+        while [[ $parent == "$LILITH_DIR"/* ]] && rmdir "$parent" 2>/dev/null; do
+            parent="${parent%/*}"
+        done
+    done < <(jq -r '[(.files, .directories) | if type == "array" then .[].key else objects | keys[] end] | sort | reverse[]' "$manifest_file" 2>/dev/null |
+        awk 'FILENAME == ARGV[1] { kept[$0]; next } !($0 in kept)' <(list_files_of_other_packages "$package_name") -)
 
     return 0
 }
@@ -996,11 +1691,8 @@ cmd_remove() {
     print_info "Removing package: $package_name"
 
     # Save dependencies before removing manifest
-    local deps_to_check=""
-    local manifest_file="$MANIFESTS_DIR/${package_name}.manifest"
-    if [ -f "$manifest_file" ]; then
-        deps_to_check=$(jq -r '.deps // {} | keys[]' "$manifest_file" 2>/dev/null | tr '\n' ' ')
-    fi
+    local deps_to_check
+    deps_to_check=$(get_installed_deps "$package_name")
 
     # Remove package files
     if ! remove_package_files "$package_name"; then
@@ -1011,34 +1703,13 @@ cmd_remove() {
     remove_from_installed "$package_name"
 
     # Remove manifest file
-    rm -f "$MANIFESTS_DIR/${package_name}.manifest"
+    rm -f "$MANIFESTS_DIR/${package_name}.manifest" "$MANIFESTS_DIR/${package_name}.auto"
 
     print_success "Successfully removed package: $package_name"
 
     # Check for orphaned dependencies and remove them if auto_remove is enabled
     print_info "Checking for orphaned dependencies..."
-
-    # Now check each dependency
-    for dep in $deps_to_check; do
-        # Extract base package name (remove version suffix)
-        local dep_base_name
-        dep_base_name=$(echo "$dep" | sed 's/-[0-9].*//')
-
-        if is_package_installed "$dep_base_name"; then
-            local required_by
-            required_by=$(is_package_required "$dep_base_name" 2>/dev/null)
-            if [ $? -ne 0 ]; then
-                # Package is not required by others, safe to remove
-                if [ $auto_remove -eq 1 ]; then
-                    print_info "Auto-removing orphaned dependency: $dep_base_name"
-                    # Pass --no-cleanup to prevent recursive symlink cleanup
-                    cmd_remove --no-cleanup "$dep_base_name"
-                else
-                    print_info "Orphaned dependency found: $dep_base_name (use 'lilith remove $dep_base_name' to remove)"
-                fi
-            fi
-        fi
-    done
+    remove_orphaned_deps "$deps_to_check" "$auto_remove"
 
     # Clean up any dead symlinks that may have been left behind (only for top-level calls)
     if [ $cleanup_symlinks -eq 1 ]; then
@@ -1167,17 +1838,15 @@ cmd_search() {
     print_info ""
 
     # Search in JSON format using jq
+    # The query is plain text, not a regex, because names can contain characters like "+"
     local results
-    if [ $search_all -eq 1 ]; then
-        # Search in both name and comment fields
-        results=$(jq -r --arg query "$query" \
-            'select((.name | test($query; "i")) or (.comment | test($query; "i"))) | 
-             "\(.name)|\(.version // "N/A")|\(.comment // "No description")"' "$PACKAGESITE_FILE" 2>/dev/null)
-    else
-        # Search only in name field
-        results=$(jq -r --arg query "$query" \
-            'select(.name | test($query; "i")) | 
-             "\(.name)|\(.version // "N/A")|\(.comment // "No description")"' "$PACKAGESITE_FILE" 2>/dev/null)
+    if ! results=$(jq -r --arg query "$query" --argjson all "$search_all" \
+        '($query | ascii_downcase) as $q |
+         select((.name | ascii_downcase | contains($q)) or
+                ($all == 1 and (.comment // "" | ascii_downcase | contains($q)))) |
+         "\(.name)|\(.version // "N/A")|\(.comment // "No description")"' "$PACKAGESITE_FILE"); then
+        print_error "Failed to search package metadata. Try: lilith update-metadata"
+        return 1
     fi
 
     if [ -n "$results" ]; then
@@ -1214,8 +1883,10 @@ cmd_list() {
     printf "%-25s %-15s %-40s %s\n" "Package" "Version" "Description" "Origin"
     printf "%-25s %-15s %-40s %s\n" "-------" "-------" "-----------" "------"
     awk -F: '{ 
-        desc = $3; if (length(desc) > 38) desc = substr(desc, 1, 35) "..."
-        printf "%-25s %-15s %-40s %s\n", $1, $2, desc, $4 
+        # The description may contain colons, so take everything between version and origin
+        desc = $3; for (i = 4; i < NF; i++) desc = desc ":" $i
+        if (length(desc) > 38) desc = substr(desc, 1, 35) "..."
+        printf "%-25s %-15s %-40s %s\n", $1, $2, desc, $NF 
     }' "$INSTALLED_PACKAGES_FILE"
 
     return 0
@@ -1258,6 +1929,8 @@ COMMANDS:
     install-local [options] <file> Install a package from a local .pkg file
                                   Options: --force (force reinstall if already installed)
     update <package>              Update a package to the latest version
+                                  Options: -a/--all (update all packages, without a name)
+    outdated                      List installed packages that can be updated
     remove [options] <package>    Remove a package from the system
                                   Options: --force (remove even if required by others)
                                            --no-auto-remove (keep orphaned dependencies)
@@ -1276,8 +1949,8 @@ ENVIRONMENT:
         export PATH="$HOME/.lilith/bin:$HOME/.lilith/sbin:$PATH"
         export LD_LIBRARY_PATH="$HOME/.lilith/lib:$LD_LIBRARY_PATH"
         export MANPATH="$HOME/.lilith/share/man:$MANPATH"
-        export C_INCLUDE_PATH="$HOME/.lilith/include:$C_INCLUDE_PATH"
-        export CPLUS_INCLUDE_PATH="$HOME/.lilith/include:$CPLUS_INCLUDE_PATH"
+        export C_INCLUDE_PATH="$HOME/.lilith/include${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+        export CPLUS_INCLUDE_PATH="$HOME/.lilith/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
         export PKG_CONFIG_PATH="$HOME/.lilith/lib/pkgconfig:$HOME/.lilith/libdata/pkgconfig:$PKG_CONFIG_PATH"
 EOF
 }
@@ -1329,8 +2002,8 @@ show_environment_setup() {
     print_info '  export PATH="$HOME/.lilith/bin:$HOME/.lilith/sbin:$PATH"'
     print_info '  export LD_LIBRARY_PATH="$HOME/.lilith/lib:$LD_LIBRARY_PATH"'
     print_info '  export MANPATH="$HOME/.lilith/share/man:$MANPATH"'
-    print_info '  export C_INCLUDE_PATH="$HOME/.lilith/include:$C_INCLUDE_PATH"'
-    print_info '  export CPLUS_INCLUDE_PATH="$HOME/.lilith/include:$CPLUS_INCLUDE_PATH"'
+    print_info '  export C_INCLUDE_PATH="$HOME/.lilith/include${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"'
+    print_info '  export CPLUS_INCLUDE_PATH="$HOME/.lilith/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"'
     print_info '  export PKG_CONFIG_PATH="$HOME/.lilith/lib/pkgconfig:$HOME/.lilith/libdata/pkgconfig:$PKG_CONFIG_PATH"'
 }
 
@@ -1338,29 +2011,37 @@ show_environment_setup() {
 # Main function
 #
 main() {
+    use_system_tools
+
     if ! check_dependencies; then
         exit 1
     fi
 
+    trap cleanup_temp_files EXIT
+    trap 'exit 1' HUP INT TERM
+
     case "${1:-help}" in
     install)
         shift
-        if cmd_install "$@"; then
-            # Show environment setup instructions only after successful installation
-            print_info ""
-            show_environment_setup
-        fi
+        cmd_install "$@" || exit 1
+        # Show environment setup instructions only after successful installation
+        print_info ""
+        show_environment_setup
         ;;
     install-local)
         shift
-        if cmd_install_local "$@"; then
-            # Show environment setup instructions only after successful installation
-            print_info ""
-            show_environment_setup
-        fi
+        cmd_install_local "$@" || exit 1
+        # Show environment setup instructions only after successful installation
+        print_info ""
+        show_environment_setup
         ;;
     update)
-        cmd_update "$2"
+        shift
+        cmd_update "$@"
+        ;;
+    outdated)
+        shift
+        cmd_outdated "$@"
         ;;
     remove)
         shift
