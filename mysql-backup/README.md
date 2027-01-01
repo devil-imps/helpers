@@ -73,7 +73,6 @@ cp ~/backups-mysql/mXXXX_database.2027-01-31.sql.gz ~/restore.sql.gz
     ```sh
     devil mysql db del mXXXX_restore
     devil mysql user del mXXXX_restore
-    rm ~/restore.sql.gz
     ```
 
 ### Into the live database
@@ -82,6 +81,11 @@ cp ~/backups-mysql/mXXXX_database.2027-01-31.sql.gz ~/restore.sql.gz
 gunzip -c ~/restore.sql.gz | mysql -h mysqlX.mydevil.net -u mXXXX_owner -p
 ```
 Tables created after the backup are not removed.
+
+When you do not need the copy of the backup anymore, delete it:
+```sh
+rm ~/restore.sql.gz
+```
 
 ## Example .my.cnf
 ```
